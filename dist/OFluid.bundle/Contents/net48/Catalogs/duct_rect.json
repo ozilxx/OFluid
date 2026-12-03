@@ -1,0 +1,19 @@
+{
+  "id": "DUCTR",
+  "name": "Rectangular duct (SMACNA) - type any W x H",
+  "display": "Rectangular duct",
+  "source": "SMACNA HVAC Duct Construction Standards: radius elbow R/W = 1.0 (centreline), straight branch with 100 mm collar, transitions max 15 deg per side.",
+  "disciplines": [ "HVAC" ],
+  "material": "Galvanised steel",
+  "shape": "rect",
+  "tagPrefix": "",
+  "elbowRadiusFactor": 1.0,
+  "sizes": [
+    { "key": "200x150" }, { "key": "250x200" }, { "key": "300x200" }, { "key": "300x250" },
+    { "key": "400x250" }, { "key": "400x300" }, { "key": "500x300" }, { "key": "500x400" },
+    { "key": "600x300" }, { "key": "600x400" }, { "key": "700x400" }, { "key": "800x400" },
+    { "key": "800x500" }, { "key": "1000x500" }, { "key": "1200x500" }, { "key": "1200x600" },
+    { "key": "1500x600" }, { "key": "1800x700" }, { "key": "2000x800" }
+  ],
+  "reducers": []
+}

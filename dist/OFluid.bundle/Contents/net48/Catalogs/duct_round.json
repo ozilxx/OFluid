@@ -1,0 +1,18 @@
+{
+  "id": "DUCTO",
+  "name": "Round spiral duct (SMACNA)",
+  "display": "Round spiral duct",
+  "source": "SMACNA round spiral duct: gored elbow R = 1.5 D, conical tee/branch with 75 mm collar, transitions max 15 deg per side.",
+  "disciplines": [ "HVAC" ],
+  "material": "Galvanised steel",
+  "shape": "round",
+  "tagPrefix": "Ø",
+  "elbowRadiusFactor": 1.5,
+  "sizes": [
+    { "key": "100" }, { "key": "125" }, { "key": "150" }, { "key": "200" }, { "key": "250" },
+    { "key": "300" }, { "key": "350" }, { "key": "400" }, { "key": "450" }, { "key": "500" },
+    { "key": "560" }, { "key": "630" }, { "key": "710" }, { "key": "800" }, { "key": "900" },
+    { "key": "1000" }, { "key": "1120" }, { "key": "1250" }
+  ],
+  "reducers": []
+}

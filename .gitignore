@@ -1,0 +1,17 @@
+# Large BIM/CAD files - never commit
+*.rvt
+*.rfa
+*.rte
+*.dwg
+*.bak
+*.nwd
+*.nwc
+*.ifc
+*.zip
+
+# Build output
+bin/
+obj/
+*.pdb
+.vs/
+*.user
