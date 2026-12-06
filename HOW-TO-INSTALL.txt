@@ -1,0 +1,10 @@
+OFluid for AutoCAD 2020-2027 (tested on 2022) - install steps
+1. Close every AutoCAD window.
+2. Right-click this ZIP > Extract All. (Don't run it from inside the ZIP.)
+3. Open the extracted folder and double-click install.bat.
+   If AutoCAD is still shutting down, the installer waits for it (up to 2 minutes).
+   Wait for the green line 'OFluid 1.0.0 installed to ...'. A red 'NOT installed' line says why it stopped.
+   Press any key to close the window.
+4. Start AutoCAD. If it asks about loading OFluid.dll, click 'Always Load'.
+5. The OFluid ribbon tab appears. Type OFLUID to open the palette.
+To remove: close AutoCAD, double-click uninstall.bat.
