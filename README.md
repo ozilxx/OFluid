@@ -26,6 +26,9 @@ One autoload bundle (`OFluid.bundle`) holds both builds. AutoCAD picks the right
 3. Double-click **`install.bat`**.
    - It copies `dist\OFluid.bundle` to `%APPDATA%\Autodesk\ApplicationPlugins\`.
    - It unblocks the downloaded files.
+   - If AutoCAD is still closing, it waits up to 2 minutes for `acad.exe` to exit instead of stopping.
+   - It clears AutoCAD's registry records of an older OFluid build, so the new one registers cleanly.
+   - It ends with a green **installed** line, or a red **NOT installed** line that says why.
    - To install for every user on the PC, run `install.ps1 -AllUsers` from an administrator PowerShell. That installs to `%ProgramData%\Autodesk\ApplicationPlugins\` instead.
 4. Start AutoCAD. If AutoCAD asks about loading `OFluid.dll`, choose **Always Load**.
 5. The **OFluid** ribbon tab and palette appear. Type `OFLUID` to open the palette.
@@ -70,4 +73,5 @@ This builds `net48` (AutoCAD 2020–2024) and `net8.0-windows` (AutoCAD 2025+). 
 - **Nothing loads:**
   - Check that the folder is `...\ApplicationPlugins\OFluid.bundle\PackageContents.xml`. A ZIP extract often adds an extra folder level.
   - Check that the files are unblocked. `install.bat` does this for you.
+- **AutoCAD still loads an old OFluid after installing:** the installer did not finish, usually because `acad.exe` was still running. Run `install.bat` again and wait for the green line.
 - **Security prompt every start:** choose **Always Load**. Alternatively, add the bundle folder to AutoCAD's *Trusted Locations* in Options → Files.
