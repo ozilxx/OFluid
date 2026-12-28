@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <!--
     One source tree, two builds:
@@ -14,12 +14,13 @@
     <LangVersion>latest</LangVersion>
     <AssemblyName>OFluid</AssemblyName>
     <RootNamespace>OFluid</RootNamespace>
-    <Version>1.0.0</Version>
+    <Version>2.0.0</Version>
     <PlatformTarget>x64</PlatformTarget>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <DebugType>none</DebugType>
     <Deterministic>true</Deterministic>
     <PathMap>$(MSBuildProjectDirectory)=OFluid</PathMap>
+    <DefaultItemExcludes>$(DefaultItemExcludes);tests\**</DefaultItemExcludes>
     <NoWarn>CA1416;MSB3277;NU1701</NoWarn>
   </PropertyGroup>
 

@@ -5,7 +5,7 @@ using AcApp = Autodesk.AutoCAD.ApplicationServices.Core.Application;
 
 namespace OFluid
 {
-    /// <summary>"OFluid" ribbon tab with the main tools.</summary>
+    /// <summary>"OFluid" AutoCAD ribbon tab styled with Ozil brand marks and colours.</summary>
     public static class OfRibbon
     {
         const string TabId = "OFLUID_TAB";
@@ -34,22 +34,21 @@ namespace OFluid
             }
         }
 
-        static readonly System.Windows.Media.Color IconColor = System.Windows.Media.Color.FromRgb(0x3B, 0x9C, 0xF5);
+        static readonly System.Windows.Media.Color CreamIcon = OzilTheme.ColorCream;
+        static readonly System.Windows.Media.Color InkLightIcon = OzilTheme.ColorInkLight;
 
-        static RibbonButton Btn(string text, string cmd, string tip, string icon) => new()
+        static RibbonButton Btn(string text, string cmd, string tip, string icon, bool accent = false) => new()
         {
             Text = text, ShowText = true, ShowImage = true, CommandParameter = cmd, CommandHandler = new Cmd(),
             ToolTip = tip, Size = RibbonItemSize.Large, Orientation = System.Windows.Controls.Orientation.Vertical,
-            LargeImage = Icons.Image(icon, IconColor), Image = Icons.Image(icon, IconColor),
+            LargeImage = icon == "ozilMark" ? Icons.OzilMarkImage() : Icons.Image(icon, accent ? InkLightIcon : CreamIcon),
+            Image = icon == "ozilMark" ? Icons.OzilMarkImage() : Icons.Image(icon, accent ? InkLightIcon : CreamIcon),
         };
 
         static RibbonPanel Panel(string title, params RibbonButton[] buttons)
         {
             var src = new RibbonPanelSource { Title = title };
-            for (int i = 0; i < buttons.Length; i++)
-            {
-                src.Items.Add(buttons[i]);
-            }
+            foreach (var b in buttons) src.Items.Add(b);
             return new RibbonPanel { Source = src };
         }
 
@@ -58,14 +57,46 @@ namespace OFluid
             var ribbon = ComponentManager.Ribbon;
             if (ribbon == null || ribbon.FindTab(TabId) != null) return;
             var tab = new RibbonTab { Title = "OFluid", Id = TabId };
-            tab.Panels.Add(Panel("Palette", Btn("OFluid Palette", "OFLUID", "Show the docked OFluid palette", "palette"), Btn("Settings", "OFSET", "Discipline, system, material, size", "settings")));
-            tab.Panels.Add(Panel("Draw", Btn("Draw", "OFDRAW", "Draw pipe / duct with real-size fittings", "draw"), Btn("Split", "OFSPLIT", "Split a run in two", "split"), Btn("Info", "OFINFO", "Show run data", "info")));
+
+            tab.Panels.Add(Panel("Ozil",
+                Btn("Palette", "OFLUID", "Show the docked OFluid palette", "ozilMark"),
+                Btn("Settings", "OFSET", "Discipline, system, material, size", "settings"),
+                Btn("Units", "OFUNITS", "Drawing units and plot scale", "units")));
+
+            tab.Panels.Add(Panel("Draw",
+                Btn("Draw", "OFDRAW", "Draw pipe or duct with live preview", "draw", accent: true),
+                Btn("Convert", "OFCONVERT", "Convert lines and polylines to runs", "convert"),
+                Btn("Parallel", "OFMULTI", "Draw parallel rack of runs", "parallel"),
+                Btn("Flex Duct", "OFFLEX", "Draw corrugated flexible duct", "flex"),
+                Btn("Match", "OFMATCH", "Match run properties", "match")));
+
+            tab.Panels.Add(Panel("Route",
+                Btn("Offset", "OFOFFSET", "45/90 deg plan offset or vertical jump", "offset"),
+                Btn("Crossing", "OFBREAK", "Break lower crossing run as hidden", "crossing"),
+                Btn("Split", "OFSPLIT", "Split a run in two", "split"),
+                Btn("Flip", "OFFLIP", "Flip valve, elbow, shoe, or reducer", "flip")));
+
             tab.Panels.Add(Panel("Rise / Drop",
-                Btn("Elbow Up", "OFELBOWUP", "Elbow up at run end", "elbowUp"), Btn("Elbow Down", "OFELBOWDOWN", "Elbow down at run end", "elbowDown"), Btn("Remove", "OFVREMOVE", "Remove nearest rise/drop", "remove"),
-                Btn("Tee Up", "OFTEEUP", "Tee up on a run", "teeUp"), Btn("Tee Down", "OFTEEDOWN", "Tee down on a run", "teeDown"),
-                Btn("Riser Tee", "OFRISERTEE", "Vertical tee: riser up and down, pipe as branch", "riserTee")));
-            tab.Panels.Add(Panel("Valves", Btn("Valve", "OFVALVE", "Insert valves / dampers on runs", "valve")));
-            tab.Panels.Add(Panel("Modify", Btn("Size", "OFSIZE", "Change size", "size"), Btn("System", "OFSYSTEM", "Change system", "system"), Btn("Tag", "OFTAG", "Tag on/off/suffix", "tag"), Btn("Rebuild", "OFREGEN", "Rebuild all", "rebuild")));
+                Btn("Elbow Up", "OFELBOWUP", "Elbow up at run end", "elbowUp"),
+                Btn("Elbow Down", "OFELBOWDOWN", "Elbow down at run end", "elbowDown"),
+                Btn("Tee Up", "OFTEEUP", "Tee up on a run", "teeUp"),
+                Btn("Tee Down", "OFTEEDOWN", "Tee down on a run", "teeDown"),
+                Btn("Riser Tee", "OFRISERTEE", "Vertical riser tee (up and down)", "riserTee"),
+                Btn("End Cap", "OFCAP", "Toggle end cap or blind flange", "cap"),
+                Btn("Remove", "OFVREMOVE", "Remove nearest rise/drop, cap, or valve", "remove")));
+
+            tab.Panels.Add(Panel("Valves",
+                Btn("Valve", "OFVALVE", "Insert valves or dampers on runs", "valve")));
+
+            tab.Panels.Add(Panel("Modify & BOQ",
+                Btn("Size", "OFSIZE", "Change size", "size"),
+                Btn("System", "OFSYSTEM", "Change system", "system"),
+                Btn("Elev / Ins", "OFELEV", "Set elevation, slope, and insulation", "elev"),
+                Btn("Tag", "OFTAG", "Tag on/off/suffix/MLeader", "tag"),
+                Btn("BOQ", "OFBOQ", "Export Bill of Quantities table or CSV", "boq"),
+                Btn("Info", "OFINFO", "Show run data", "info"),
+                Btn("Rebuild", "OFREGEN", "Rebuild all runs", "rebuild")));
+
             ribbon.Tabs.Add(tab);
         }
     }
