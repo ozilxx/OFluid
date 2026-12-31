@@ -9,16 +9,16 @@
   "style": "socket",
   "tagPrefix": "Cu ",
   "sizes": [
-    { "key": "6.35",  "label": "1/4\"",   "od": 6.35,  "fitOd": 9.5,  "e90": 15, "e45": 11, "teeRun": 15, "teeBranch": 15, "red": 18 },
-    { "key": "9.52",  "label": "3/8\"",   "od": 9.52,  "fitOd": 13,   "e90": 19, "e45": 13, "teeRun": 19, "teeBranch": 19, "red": 22 },
-    { "key": "12.7",  "label": "1/2\"",   "od": 12.7,  "fitOd": 16.5, "e90": 24, "e45": 16, "teeRun": 24, "teeBranch": 24, "red": 26 },
-    { "key": "15.88", "label": "5/8\"",   "od": 15.88, "fitOd": 20,   "e90": 28, "e45": 19, "teeRun": 28, "teeBranch": 28, "red": 30 },
-    { "key": "19.05", "label": "3/4\"",   "od": 19.05, "fitOd": 23.5, "e90": 33, "e45": 22, "teeRun": 33, "teeBranch": 33, "red": 34 },
-    { "key": "22.22", "label": "7/8\"",   "od": 22.22, "fitOd": 27,   "e90": 38, "e45": 25, "teeRun": 38, "teeBranch": 38, "red": 38 },
-    { "key": "28.58", "label": "1 1/8\"", "od": 28.58, "fitOd": 34,   "e90": 46, "e45": 30, "teeRun": 46, "teeBranch": 46, "red": 44 },
-    { "key": "34.93", "label": "1 3/8\"", "od": 34.93, "fitOd": 41,   "e90": 54, "e45": 35, "teeRun": 54, "teeBranch": 54, "red": 50 },
-    { "key": "41.28", "label": "1 5/8\"", "od": 41.28, "fitOd": 48,   "e90": 62, "e45": 40, "teeRun": 62, "teeBranch": 62, "red": 56 },
-    { "key": "53.98", "label": "2 1/8\"", "od": 53.98, "fitOd": 61.5, "e90": 78, "e45": 50, "teeRun": 78, "teeBranch": 78, "red": 68 }
+    { "key": "6.35",  "label": "1/4\"",   "od": 6.35,  "fitOd": 9.5,  "e90": 15, "e45": 11, "teeRun": 15, "teeBranch": 15, "red": 18, "wallMm": 0.76 },
+    { "key": "9.52",  "label": "3/8\"",   "od": 9.52,  "fitOd": 13,   "e90": 19, "e45": 13, "teeRun": 19, "teeBranch": 19, "red": 22, "wallMm": 0.81 },
+    { "key": "12.7",  "label": "1/2\"",   "od": 12.7,  "fitOd": 16.5, "e90": 24, "e45": 16, "teeRun": 24, "teeBranch": 24, "red": 26, "wallMm": 0.81 },
+    { "key": "15.88", "label": "5/8\"",   "od": 15.88, "fitOd": 20,   "e90": 28, "e45": 19, "teeRun": 28, "teeBranch": 28, "red": 30, "wallMm": 0.89 },
+    { "key": "19.05", "label": "3/4\"",   "od": 19.05, "fitOd": 23.5, "e90": 33, "e45": 22, "teeRun": 33, "teeBranch": 33, "red": 34, "wallMm": 0.89 },
+    { "key": "22.22", "label": "7/8\"",   "od": 22.22, "fitOd": 27,   "e90": 38, "e45": 25, "teeRun": 38, "teeBranch": 38, "red": 38, "wallMm": 1.14 },
+    { "key": "28.58", "label": "1 1/8\"", "od": 28.58, "fitOd": 34,   "e90": 46, "e45": 30, "teeRun": 46, "teeBranch": 46, "red": 44, "wallMm": 1.27 },
+    { "key": "34.93", "label": "1 3/8\"", "od": 34.93, "fitOd": 41,   "e90": 54, "e45": 35, "teeRun": 54, "teeBranch": 54, "red": 50, "wallMm": 1.40 },
+    { "key": "41.28", "label": "1 5/8\"", "od": 41.28, "fitOd": 48,   "e90": 62, "e45": 40, "teeRun": 62, "teeBranch": 62, "red": 56, "wallMm": 1.52 },
+    { "key": "53.98", "label": "2 1/8\"", "od": 53.98, "fitOd": 61.5, "e90": 78, "e45": 50, "teeRun": 78, "teeBranch": 78, "red": 68, "wallMm": 1.78 }
   ],
   "reducers": []
 }

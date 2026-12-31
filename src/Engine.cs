@@ -288,6 +288,7 @@ namespace OFluid
                         System = data.System ?? "",
                         Discipline = Systems.Get(data.System).Discipline,
                         CenterElevMm = centerMm,
+                        InsulationMm = data.InsulationMm,
                         IsFlex = data.IsFlex,
                         StartEvt = data.StartEvt,
                         EndEvt = data.EndEvt,
@@ -297,7 +298,7 @@ namespace OFluid
                 }
                 if (gRuns.Count > 0)
                 {
-                    var graph = RunGraph.Build(gRuns, Generator.TolMm);
+                    var graph = RunGraph.Build(gRuns, Generator.TolMm, includeConflicts: false);
                     foreach (var kv in graph.Adjacency)
                     {
                         if (!byHandle.TryGetValue(kv.Key, out var srcId)) continue;

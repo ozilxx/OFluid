@@ -584,5 +584,200 @@ namespace OFluid.Tests
             var v2 = snapped[2] - snapped[1];
             Assert.Equal(0.0, v1.Dot(v2), 3);
         }
+
+        [Fact]
+        public void LevelModel_NormalizeRef_SeparatesPipeAndDuct_And_SanitizeRef()
+        {
+            Assert.Equal("BOP", LevelModel.NormalizeRef("BOD", isDuct: false));
+            Assert.Equal("COP", LevelModel.NormalizeRef("COD", isDuct: false));
+            Assert.Equal("TOP", LevelModel.NormalizeRef("TOD", isDuct: false));
+            Assert.Equal("IL", LevelModel.NormalizeRef("IL", isDuct: false));
+            Assert.Equal("BOP", LevelModel.NormalizeRef("", isDuct: false));
+
+            Assert.Equal("BOD", LevelModel.NormalizeRef("BOP", isDuct: true));
+            Assert.Equal("COD", LevelModel.NormalizeRef("COP", isDuct: true));
+            Assert.Equal("TOD", LevelModel.NormalizeRef("TOP", isDuct: true));
+            Assert.Equal("BOD", LevelModel.NormalizeRef("IL", isDuct: true));
+            Assert.Equal("BOD", LevelModel.NormalizeRef("", isDuct: true));
+
+            Assert.Equal("IL", LevelModel.SanitizeRef("il", "BOD"));
+            Assert.Equal("BOP", LevelModel.SanitizeRef("bop", "BOD"));
+            Assert.Equal("BOD", LevelModel.SanitizeRef("invalid", "BOD"));
+        }
+
+        [Fact]
+        public void Catalogs_HaveWallMm_MakingIL_DifferFromBOP()
+        {
+            foreach (var famId in new[] { "PPR", "PVCU", "STEEL", "COPPER", "HDPE" })
+            {
+                var fam = Catalog.Get(famId);
+                Assert.NotNull(fam);
+                Assert.NotEmpty(fam.Sizes);
+                foreach (var sz in fam.Sizes)
+                {
+                    var d = Catalog.Resolve(fam, sz.Key);
+                    Assert.NotNull(d);
+                    Assert.True(d.WallMm > 0, $"{famId} {sz.Key} missing wallMm");
+                    double cIl = LevelModel.ToCenterMm(2.0, "IL", d.H, d.WallMm);
+                    double cBop = LevelModel.ToCenterMm(2.0, "BOP", d.H, d.WallMm);
+                    Assert.True(Math.Abs(cIl - cBop) > 0.5, $"{famId} {sz.Key} IL should differ from BOP");
+                }
+            }
+        }
+
+        [Fact]
+        public void LevelModel_CompareCrossingEnvelopes_ClearVsClash()
+        {
+            var high = LevelModel.VerticalEnvelopeMm(3.50, "BOD", 400, insMm: 25);   // 3475..3925
+            var low = LevelModel.VerticalEnvelopeMm(3.00, "BOD", 400, insMm: 25);    // 2975..3425
+            Assert.Equal(LevelModel.CrossingRelation.AClearOverB, LevelModel.CompareCrossingEnvelopes(high, low));
+            Assert.Equal(LevelModel.CrossingRelation.BClearOverA, LevelModel.CompareCrossingEnvelopes(low, high));
+
+            var midIns = LevelModel.VerticalEnvelopeMm(3.30, "BOD", 400, insMm: 50); // 3250..3750
+            Assert.Equal(LevelModel.CrossingRelation.Clash, LevelModel.CompareCrossingEnvelopes(high, midIns));
+            Assert.Equal(LevelModel.CrossingRelation.Clash, LevelModel.CompareCrossingEnvelopes(low, low));
+        }
+
+        [Fact]
+        public void Catalog_BadGaugeAndLayerJson_ReportedWithoutCorruptingDefaults()
+        {
+            string tmp = Path.Combine(Path.GetTempPath(), "ofluid_test_badjson_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmp);
+            try
+            {
+                File.WriteAllText(Path.Combine(tmp, "duct_gauges.json"), "{ invalid json !!!");
+                File.WriteAllText(Path.Combine(tmp, "layers.json"), "{ bad: [");
+                Catalog.Load(tmp);
+
+                Assert.Contains("duct_gauges", Catalog.LoadReport, StringComparison.OrdinalIgnoreCase);
+                Assert.Contains("layers", Catalog.LoadReport, StringComparison.OrdinalIgnoreCase);
+
+                var ductFam = new Family { Id = "DUCTR", Shape = "rect" };
+                var (ga, thk, kgM2) = DuctGaugeCatalog.Lookup(new Dims { Fam = ductFam, W = 600, H = 400 });
+                Assert.Equal(24, ga);
+                Assert.Equal(0.70, thk, 2);
+                Assert.True(kgM2 > 0);
+                Assert.Equal("OF-{DISC}-{SYS}", LayerConfig.Current.Pattern);
+            }
+            finally
+            {
+                LayerConfig.Reset();
+                DuctGaugeCatalog.Reset();
+                Catalog.Load(Path.Combine(AppContext.BaseDirectory, "Catalogs"));
+                Directory.Delete(tmp, true);
+            }
+        }
+
+        [Fact]
+        public void RunGraph_LazyConflicts_And_SpatialGridScale()
+        {
+            var runs = new List<GraphRun>();
+            for (int i = 0; i < 60; i++)
+            {
+                double x = i * 5000.0;
+                runs.Add(new GraphRun
+                {
+                    Id = $"A{i}", HandleVal = (ulong)(i * 2 + 1), FamilyId = "PPR",
+                    WidthMm = 63, HeightMm = 63, System = "CW",
+                    PtsMm = new() { new(x, 0), new(x + 2500, 0) },
+                });
+                runs.Add(new GraphRun
+                {
+                    Id = $"B{i}", HandleVal = (ulong)(i * 2 + 2), FamilyId = "PPR",
+                    WidthMm = 63, HeightMm = 63, System = i == 10 ? "HW" : "CW",
+                    PtsMm = new() { new(x + 2500, 0), new(x + 4000, 0) },
+                });
+            }
+
+            var g = RunGraph.Build(runs, tolMm: 1.0, includeConflicts: false);
+            Assert.Empty(g.Conflicts);
+            Assert.Equal(ConnKind.Inline, g.GetConn("A0", 1)?.Kind);
+            Assert.Equal("B0", g.GetConn("A0", 1)?.Other.Id);
+            Assert.Equal(ConnKind.Inline, g.GetConn("A59", 1)?.Kind);
+            Assert.Equal("B59", g.GetConn("A59", 1)?.Other.Id);
+            Assert.Null(g.GetConn("A10", 1)); // CW meets HW
+
+            var issues = g.FindIssues(nearMissMaxMm: 50.0);
+            Assert.Contains(g.Conflicts, c => (c.RunId == "A10" && c.OtherRunId == "B10") || (c.RunId == "B10" && c.OtherRunId == "A10"));
+            Assert.Contains(issues, iss => iss.Code == "CONFLICT");
+        }
+
+        [Fact]
+        public void RunGraph_BullheadNode_LargeMainNotOutrankedBySmallBranches()
+        {
+            var main = new GraphRun { Id = "MAIN", HandleVal = 10, FamilyId = "PPR", WidthMm = 100, HeightMm = 100, System = "CW", PtsMm = new() { new(0, 0), new(1000, 0) } };
+            var brL = new GraphRun { Id = "BL", HandleVal = 1, FamilyId = "PPR", WidthMm = 32, HeightMm = 32, System = "CW", PtsMm = new() { new(1000, 0), new(1000, 800) } };
+            var brR = new GraphRun { Id = "BR", HandleVal = 2, FamilyId = "PPR", WidthMm = 32, HeightMm = 32, System = "CW", PtsMm = new() { new(1000, 0), new(1000, -800) } };
+            var g = RunGraph.Build(new[] { main, brL, brR });
+
+            Assert.Equal(ConnKind.BodyBranch, g.GetConn("BL", 0)?.Kind);
+            Assert.Equal("MAIN", g.GetConn("BL", 0)?.Other.Id);
+            Assert.Equal(ConnKind.BodyBranch, g.GetConn("BR", 0)?.Kind);
+            Assert.Equal("MAIN", g.GetConn("BR", 0)?.Other.Id);
+
+            var issues = g.FindIssues(nearMissMaxMm: 50.0);
+            // MAIN's port 1 at (1000,0) hosts the bullhead tee so only MAIN's far end (0,0) should be OPEN
+            var mainOpens = issues.Where(i => i.Code == "OPEN" && i.RunId == "MAIN").ToList();
+            Assert.Single(mainOpens);
+            Assert.Equal(0.0, mainOpens[0].PointMm.X, 1);
+        }
+
+        [Fact]
+        public void RunGraph_OFCheck_OppositeDuctTakeoffs_DuctWallStop_And_CrossSystemOverlap()
+        {
+            // Opposite cross-family duct take-offs at same station on DUCTR 600x400 main -> zero CONFLICT
+            var main = new GraphRun { Id = "M", HandleVal = 1, FamilyId = "DUCTR", IsDuct = true, IsRect = true, WidthMm = 600, HeightMm = 400, System = "SA", PtsMm = new() { new(0, 0), new(4000, 0) } };
+            var brRect = new GraphRun { Id = "BR1", HandleVal = 2, FamilyId = "DUCTR", IsDuct = true, IsRect = true, WidthMm = 300, HeightMm = 200, System = "SA", PtsMm = new() { new(2000, 0), new(2000, 1500) } };
+            var brRnd = new GraphRun { Id = "BR2", HandleVal = 3, FamilyId = "DUCTO", IsDuct = true, IsRect = false, WidthMm = 200, HeightMm = 200, System = "SA", PtsMm = new() { new(2000, 0), new(2000, -1500) } };
+            // Branch stopping at outer wall (y = 300) of 600x400 duct
+            var wallStop = new GraphRun { Id = "WS", HandleVal = 4, FamilyId = "DUCTO", IsDuct = true, IsRect = false, WidthMm = 200, HeightMm = 200, System = "SA", PtsMm = new() { new(1000, 300), new(1000, 1200) } };
+            var g1 = RunGraph.Build(new[] { main, brRect, brRnd, wallStop });
+            var issues1 = g1.FindIssues(nearMissMaxMm: 50.0);
+            Assert.Empty(g1.Conflicts);
+            Assert.Contains(issues1, i => i.Code == "NEAR-MISS" && i.RunId == "WS" && i.Message.Contains("duct wall", StringComparison.OrdinalIgnoreCase));
+
+            // Cross-system collinear overlap: overlapping elevation -> OVERLAP, cleared vertically -> no OVERLAP
+            var chws = new GraphRun { Id = "S1", HandleVal = 10, FamilyId = "STEEL", WidthMm = 100, HeightMm = 100, System = "CHWS", CenterElevMm = 3000, InsulationMm = 25, PtsMm = new() { new(0, 0), new(2000, 0) } };
+            var cwSame = new GraphRun { Id = "C1", HandleVal = 11, FamilyId = "PPR", WidthMm = 63, HeightMm = 63, System = "CW", CenterElevMm = 3020, PtsMm = new() { new(500, 80), new(1500, 80) } };
+            var cwClear = new GraphRun { Id = "C2", HandleVal = 12, FamilyId = "PPR", WidthMm = 63, HeightMm = 63, System = "CW", CenterElevMm = 3300, PtsMm = new() { new(500, 0), new(1500, 0) } };
+            var g2 = RunGraph.Build(new[] { chws, cwSame, cwClear });
+            var issues2 = g2.FindIssues(nearMissMaxMm: 50.0);
+            Assert.Contains(issues2, i => i.Code == "OVERLAP" && ((i.RunId == "S1" && i.OtherRunId == "C1") || (i.RunId == "C1" && i.OtherRunId == "S1")));
+            Assert.DoesNotContain(issues2, i => i.Code == "OVERLAP" && ((i.RunId == "S1" && i.OtherRunId == "C2") || (i.RunId == "C2" && i.OtherRunId == "S1")));
+        }
+
+        [Fact]
+        public void BoqBuilder_BuildDefaultExportPath_AutoIncrementsAndFallsBack()
+        {
+            string tmp = Path.Combine(Path.GetTempPath(), "ofluid_test_boqpath_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmp);
+            try
+            {
+                string dwg = Path.Combine(tmp, "Floor01.dwg");
+                var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                string p1 = BoqBuilder.BuildDefaultExportPath(dwg, Path.GetTempPath(), "xlsx", existing.Contains);
+                Assert.Equal(Path.Combine(tmp, "Floor01_BOQ.xlsx"), p1);
+
+                existing.Add(p1);
+                string p2 = BoqBuilder.BuildDefaultExportPath(dwg, Path.GetTempPath(), "xlsx", existing.Contains);
+                Assert.Equal(Path.Combine(tmp, "Floor01_BOQ_2.xlsx"), p2);
+
+                existing.Add(p2);
+                string p3 = BoqBuilder.BuildDefaultExportPath(dwg, Path.GetTempPath(), "xlsx", existing.Contains);
+                Assert.Equal(Path.Combine(tmp, "Floor01_BOQ_3.xlsx"), p3);
+
+                // Unsaved drawing name falls back to fallbackDir
+                string pUnsaved = BoqBuilder.BuildDefaultExportPath("Drawing1.dwg", tmp, "csv", _ => false);
+                Assert.Equal(Path.Combine(tmp, "Drawing1_BOQ.csv"), pUnsaved);
+
+                string pEmpty = BoqBuilder.BuildDefaultExportPath("", tmp, "xlsx", _ => false);
+                Assert.Equal(Path.Combine(tmp, "OFluid_BOQ.xlsx"), pEmpty);
+            }
+            finally
+            {
+                Directory.Delete(tmp, true);
+            }
+        }
     }
 }

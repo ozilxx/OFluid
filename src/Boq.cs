@@ -250,5 +250,43 @@ namespace OFluid
             if (kind.StartsWith("COUPLING", StringComparison.OrdinalIgnoreCase)) return "Grooved coupling";
             return kind;
         }
+
+        /// <summary>Builds a non-overwriting export path named after the active drawing, falling back to fallbackDir when unsaved.</summary>
+        public static string BuildDefaultExportPath(string drawingFilePath, string fallbackDir, string extension, Func<string, bool> fileExists = null)
+        {
+            string ext = (extension ?? "xlsx").Trim().TrimStart('.');
+            fileExists ??= System.IO.File.Exists;
+            string dir = fallbackDir;
+            string baseName = "OFluid_BOQ";
+            if (!string.IsNullOrWhiteSpace(drawingFilePath))
+            {
+                try
+                {
+                    string stem = System.IO.Path.GetFileNameWithoutExtension(drawingFilePath);
+                    if (!string.IsNullOrWhiteSpace(stem))
+                    {
+                        foreach (char ch in System.IO.Path.GetInvalidFileNameChars())
+                            stem = stem.Replace(ch, '_');
+                        baseName = stem.Trim() + "_BOQ";
+                    }
+                    if (System.IO.Path.IsPathRooted(drawingFilePath))
+                    {
+                        string dwgDir = System.IO.Path.GetDirectoryName(drawingFilePath);
+                        if (!string.IsNullOrWhiteSpace(dwgDir) && System.IO.Directory.Exists(dwgDir))
+                            dir = dwgDir;
+                    }
+                }
+                catch { }
+            }
+            if (string.IsNullOrWhiteSpace(dir)) dir = ".";
+            string candidate = System.IO.Path.Combine(dir, $"{baseName}.{ext}");
+            if (!fileExists(candidate)) return candidate;
+            for (int n = 2; n < 10000; n++)
+            {
+                candidate = System.IO.Path.Combine(dir, $"{baseName}_{n}.{ext}");
+                if (!fileExists(candidate)) return candidate;
+            }
+            return System.IO.Path.Combine(dir, $"{baseName}_{Guid.NewGuid():N}.{ext}");
+        }
     }
 }

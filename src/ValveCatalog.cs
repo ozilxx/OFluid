@@ -33,19 +33,21 @@ namespace OFluid
 
         public static List<ValveType> All { get; private set; } = new();
 
+        public static void Reset() => All = new();
+
         public static void Load(string catalogFolder)
         {
-            try
-            {
-                var f = Path.Combine(catalogFolder, "Valves", "valves.json");
-                All = File.Exists(f)
-                    ? JsonSerializer.Deserialize<FileModel>(File.ReadAllText(f), new JsonSerializerOptions { ReadCommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true })?.Valves ?? new()
-                    : new();
-            }
-            catch
+            var f = Path.Combine(catalogFolder ?? ".", "Valves", "valves.json");
+            if (!File.Exists(f))
             {
                 All = new();
+                return;
             }
+            var parsed = JsonSerializer.Deserialize<FileModel>(
+                File.ReadAllText(f),
+                new JsonSerializerOptions { ReadCommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+            if (parsed == null) throw new InvalidDataException("valves.json is empty or invalid.");
+            All = parsed.Valves ?? new();
         }
 
         public static void MergeFrom(string catalogFolder)

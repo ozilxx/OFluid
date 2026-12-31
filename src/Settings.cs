@@ -168,7 +168,7 @@ namespace OFluid
             if (ColorTone != "Paper" && ColorTone != "Screen") ColorTone = "Screen";
             if (Justification != "L" && Justification != "R" && Justification != "C") Justification = "C";
             if (string.IsNullOrWhiteSpace(UnitMode)) UnitMode = "Auto";
-            ElevRef = LevelModel.NormalizeRef(ElevRef, isDuct: true);
+            ElevRef = LevelModel.SanitizeRef(ElevRef, "BOD");
         }
 
         public static void Save()

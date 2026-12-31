@@ -20,6 +20,7 @@ namespace OFluid
         public string System = "";
         public string Discipline = "";
         public double? CenterElevMm;
+        public double InsulationMm;
         public bool IsFlex;
         public VEvt StartEvt;
         public VEvt EndEvt;
@@ -95,11 +96,13 @@ namespace OFluid
     }
 
     /// <summary>
-    /// AutoCAD-free connection graph for OFluid runs.
-    /// Replaces pairwise first-match lookup and in-memory Related cache.
+    /// AutoCAD-free connection graph for OFluid runs with 2D spatial hash indexing.
     /// </summary>
     public sealed class RunGraph
     {
+        const double CellMm = 2000.0;
+        const int MaxSpanCells = 4096;
+
         public double TolMm { get; private set; }
         public double ElevTolMm { get; private set; }
         public List<GraphRun> Runs { get; } = new();
@@ -108,8 +111,98 @@ namespace OFluid
         public List<CheckIssue> Conflicts { get; } = new();
 
         readonly Dictionary<string, GraphConn> _conns = new(StringComparer.OrdinalIgnoreCase);
+        readonly HashSet<string> _hostedPortKeys = new(StringComparer.OrdinalIgnoreCase);
+        readonly List<(GraphRun run, int port, Pt2 pt)> _ports = new();
+        readonly Dictionary<long, List<int>> _portGrid = new();
+        readonly Dictionary<long, List<int>> _runGrid = new();
+        readonly List<int> _oversizedRuns = new();
+        double _maxRunWidthMm;
+        double _maxInsMm;
+        bool _conflictsComputed;
 
         static string PortKey(string id, int port) => id + "#" + port;
+        static int CellCoord(double v) => (int)Math.Floor(v / CellMm);
+        static long CellKey(int cx, int cy) => ((long)cx << 32) | (uint)cy;
+
+        static bool SpanTooLarge(double minX, double minY, double maxX, double maxY)
+        {
+            double sx = Math.Floor(maxX / CellMm) - Math.Floor(minX / CellMm) + 1.0;
+            double sy = Math.Floor(maxY / CellMm) - Math.Floor(minY / CellMm) + 1.0;
+            return sx <= 0 || sy <= 0 || sx > MaxSpanCells || sy > MaxSpanCells || sx * sy > MaxSpanCells;
+        }
+
+        static void AddGridEntry(Dictionary<long, List<int>> grid, long key, int idx)
+        {
+            if (!grid.TryGetValue(key, out var list)) grid[key] = list = new List<int>(4);
+            list.Add(idx);
+        }
+
+        void IndexPort(int idx, Pt2 pt) => AddGridEntry(_portGrid, CellKey(CellCoord(pt.X), CellCoord(pt.Y)), idx);
+
+        void IndexRun(int idx, GraphRun r)
+        {
+            if (SpanTooLarge(r.MinX, r.MinY, r.MaxX, r.MaxY))
+            {
+                _oversizedRuns.Add(idx);
+                return;
+            }
+            int x0 = CellCoord(r.MinX), x1 = CellCoord(r.MaxX);
+            int y0 = CellCoord(r.MinY), y1 = CellCoord(r.MaxY);
+            for (int cx = x0; cx <= x1; cx++)
+                for (int cy = y0; cy <= y1; cy++)
+                    AddGridEntry(_runGrid, CellKey(cx, cy), idx);
+        }
+
+        List<int> QueryPortIndices(Pt2 pt, double radiusMm)
+        {
+            double minX = pt.X - radiusMm, maxX = pt.X + radiusMm;
+            double minY = pt.Y - radiusMm, maxY = pt.Y + radiusMm;
+            var res = new List<int>();
+            if (SpanTooLarge(minX, minY, maxX, maxY))
+            {
+                for (int i = 0; i < _ports.Count; i++) res.Add(i);
+                return res;
+            }
+            int x0 = CellCoord(minX), x1 = CellCoord(maxX);
+            int y0 = CellCoord(minY), y1 = CellCoord(maxY);
+            for (int cx = x0; cx <= x1; cx++)
+            {
+                for (int cy = y0; cy <= y1; cy++)
+                {
+                    if (_portGrid.TryGetValue(CellKey(cx, cy), out var list))
+                        res.AddRange(list);
+                }
+            }
+            return res;
+        }
+
+        List<int> QueryRunIndices(double minX, double minY, double maxX, double maxY)
+        {
+            var res = new List<int>();
+            if (SpanTooLarge(minX, minY, maxX, maxY))
+            {
+                for (int i = 0; i < Runs.Count; i++) res.Add(i);
+                return res;
+            }
+            var seen = new HashSet<int>();
+            foreach (var ov in _oversizedRuns)
+                if (seen.Add(ov)) res.Add(ov);
+            int x0 = CellCoord(minX), x1 = CellCoord(maxX);
+            int y0 = CellCoord(minY), y1 = CellCoord(maxY);
+            for (int cx = x0; cx <= x1; cx++)
+            {
+                for (int cy = y0; cy <= y1; cy++)
+                {
+                    if (!_runGrid.TryGetValue(CellKey(cx, cy), out var list)) continue;
+                    for (int k = 0; k < list.Count; k++)
+                    {
+                        int ri = list[k];
+                        if (seen.Add(ri)) res.Add(ri);
+                    }
+                }
+            }
+            return res;
+        }
 
         public static bool IsRiser(VEvt e) => e == VEvt.Up || e == VEvt.Down || e == VEvt.Both;
         public static bool SameSystem(GraphRun a, GraphRun b) =>
@@ -161,8 +254,10 @@ namespace OFluid
             seg = -1; s = 0; along = 0;
             if (self == null) return null;
             GraphRun best = null;
-            foreach (var q in Runs)
+            var cand = QueryRunIndices(pt.X - TolMm, pt.Y - TolMm, pt.X + TolMm, pt.Y + TolMm);
+            for (int ci = 0; ci < cand.Count; ci++)
             {
+                var q = Runs[cand[ci]];
                 if (q == self || q.N < 2 || q.IsFlex || !q.Near(pt, TolMm)) continue;
                 if (!SameSystem(q, self) || !BranchFamilyOk(self, q) || !LevelCompatible(self, q, false)) continue;
                 if (q.PortPt(0).DistTo(pt) <= TolMm || q.PortPt(1).DistTo(pt) <= TolMm) continue;
@@ -176,7 +271,7 @@ namespace OFluid
             return best;
         }
 
-        public static RunGraph Build(IReadOnlyList<GraphRun> runs, double tolMm = 1.0, double elevTolMm = 50.0)
+        public static RunGraph Build(IReadOnlyList<GraphRun> runs, double tolMm = 1.0, double elevTolMm = 50.0, bool includeConflicts = true)
         {
             var g = new RunGraph { TolMm = tolMm, ElevTolMm = elevTolMm };
             if (runs == null) return g;
@@ -184,21 +279,28 @@ namespace OFluid
             {
                 if (r == null || string.IsNullOrEmpty(r.Id) || r.N < 2) continue;
                 r.RefreshBounds();
+                int ri = g.Runs.Count;
                 g.Runs.Add(r);
                 g.ById[r.Id] = r;
                 g.Adjacency[r.Id] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (r.WidthMm > g._maxRunWidthMm) g._maxRunWidthMm = r.WidthMm;
+                if (r.InsulationMm > g._maxInsMm) g._maxInsMm = r.InsulationMm;
+                g.IndexRun(ri, r);
+
+                int p0Idx = g._ports.Count;
+                var p0 = r.PortPt(0);
+                g._ports.Add((r, 0, p0));
+                g.IndexPort(p0Idx, p0);
+
+                int p1Idx = g._ports.Count;
+                var p1 = r.PortPt(1);
+                g._ports.Add((r, 1, p1));
+                g.IndexPort(p1Idx, p1);
             }
 
-            // 1. Collect all endpoints and cluster compatible touching ports (<= tolMm)
-            var ports = new List<(GraphRun run, int port, Pt2 pt)>();
-            foreach (var r in g.Runs)
-            {
-                ports.Add((r, 0, r.PortPt(0)));
-                ports.Add((r, 1, r.PortPt(1)));
-            }
-
-            var visited = new bool[ports.Count];
-            for (int i = 0; i < ports.Count; i++)
+            // 1. Cluster compatible touching ports (<= tolMm) via spatial grid
+            var visited = new bool[g._ports.Count];
+            for (int i = 0; i < g._ports.Count; i++)
             {
                 if (visited[i]) continue;
                 var cluster = new List<int>();
@@ -209,11 +311,13 @@ namespace OFluid
                 {
                     int cur = q.Dequeue();
                     cluster.Add(cur);
-                    var ca = ports[cur];
-                    for (int j = 0; j < ports.Count; j++)
+                    var ca = g._ports[cur];
+                    var nearPorts = g.QueryPortIndices(ca.pt, tolMm);
+                    for (int ni = 0; ni < nearPorts.Count; ni++)
                     {
+                        int j = nearPorts[ni];
                         if (visited[j]) continue;
-                        var cb = ports[j];
+                        var cb = g._ports[j];
                         if (ca.run == cb.run) continue;
                         if (ca.pt.DistTo(cb.pt) > tolMm) continue;
                         bool riser = IsRiser(ca.run.PortEvt(ca.port)) || IsRiser(cb.run.PortEvt(cb.port));
@@ -223,21 +327,24 @@ namespace OFluid
                     }
                 }
                 if (cluster.Count >= 2)
-                    g.ResolveCluster(cluster.Select(idx => ports[idx]).ToList());
+                    g.ResolveCluster(cluster.Select(idx => g._ports[idx]).ToList());
             }
 
             // 2. Flush-edge inline duct transitions for still-unresolved duct ports
             foreach (var p in g.Runs)
             {
                 if (!p.IsDuct) continue;
+                double flushPad = Math.Max(p.WidthMm, g._maxRunWidthMm) * 0.5 + tolMm * 4.0;
                 for (int port = 0; port < 2; port++)
                 {
                     if (g.GetConn(p.Id, port) != null) continue;
                     var pt = p.PortPt(port);
                     var pDir = p.PortOut(port);
                     var pPerp = pDir.Perp();
-                    foreach (var q in g.Runs)
+                    var cand = g.QueryRunIndices(pt.X - flushPad, pt.Y - flushPad, pt.X + flushPad, pt.Y + flushPad);
+                    foreach (var ri in cand)
                     {
+                        var q = g.Runs[ri];
                         if (q == p || !q.IsDuct || !InlineFamilyOk(p, q) || !SameSystem(p, q)) continue;
                         double expectLat = Math.Abs(p.WidthMm - q.WidthMm) * 0.5;
                         if (expectLat < tolMm) continue;
@@ -281,8 +388,10 @@ namespace OFluid
                     bool riser = IsRiser(p.PortEvt(port));
                     GraphRun best = null;
                     int bestSeg = -1; double bestS = 0, bestAlong = 0;
-                    foreach (var q in g.Runs)
+                    var cand = g.QueryRunIndices(pt.X - tolMm, pt.Y - tolMm, pt.X + tolMm, pt.Y + tolMm);
+                    foreach (var ri in cand)
                     {
+                        var q = g.Runs[ri];
                         if (q == p || q.IsFlex || !q.Near(pt, tolMm)) continue;
                         if (!SameSystem(p, q) || !BranchFamilyOk(p, q) || !g.LevelCompatible(p, q, riser)) continue;
                         if (q.PortPt(0).DistTo(pt) <= tolMm || q.PortPt(1).DistTo(pt) <= tolMm) continue;
@@ -305,9 +414,17 @@ namespace OFluid
                 }
             }
 
-            // 4. Touching conflicts (port-to-port and port-to-body within tolMm with wrong system, family, or elevation)
-            g.DetectConflicts(ports);
+            // 4. Touching conflicts are optional so normal editing/snapping stays fast; OFCHECK calls EnsureConflicts().
+            if (includeConflicts)
+                g.EnsureConflicts();
             return g;
+        }
+
+        public void EnsureConflicts()
+        {
+            if (_conflictsComputed) return;
+            _conflictsComputed = true;
+            DetectConflicts(_ports);
         }
 
         void ResolveCluster(List<(GraphRun run, int port, Pt2 pt)> members)
@@ -319,7 +436,9 @@ namespace OFluid
 
             if (members.Count >= 3)
             {
-                // Multi-end node: find best collinear inline pair (same family)
+                // Multi-end node: only pair collinear runs when the largest run in the cluster participates
+                // (prevents two small collinear branches from outranking a larger perpendicular main at a bullhead node).
+                double maxArea = members.Max(m => m.run.SizeArea);
                 int idxA = -1, idxB = -1;
                 double bestArea = -1;
                 for (int i = 0; i < members.Count; i++)
@@ -328,6 +447,7 @@ namespace OFluid
                     {
                         var a = members[i]; var b = members[j];
                         if (!InlineFamilyOk(a.run, b.run)) continue;
+                        if (Math.Max(a.run.SizeArea, b.run.SizeArea) < maxArea - 1e-6) continue;
                         if (a.run.PortOut(a.port).Dot(b.run.PortOut(b.port)) < -0.95)
                         {
                             double area = a.run.SizeArea + b.run.SizeArea;
@@ -366,18 +486,23 @@ namespace OFluid
                     return;
                 }
 
-                // Fallback: largest run owns node, others attach as BodyBranch (or Inline if same family)
+                // Fallback (including bullhead nodes): largest run owns node, others attach as BodyBranch.
                 var top = members.OrderByDescending(m => m.run.SizeArea).ThenBy(m => m.run.HandleVal).First();
                 int tSeg = top.port == 0 ? 0 : top.run.N - 2;
                 double tSegLen = top.run.PtsMm[tSeg].DistTo(top.run.PtsMm[tSeg + 1]);
                 double tS = top.port == 0 ? 0 : tSegLen;
                 double tAlong = top.port == 0 ? 0 : top.run.TotalLengthMm;
+                int attached = 0;
                 foreach (var m in members)
                 {
                     if (m.run == top.run) continue;
                     if (BranchFamilyOk(m.run, top.run))
+                    {
                         SetConn(m.run, m.port, new GraphConn { Other = top.run, Kind = ConnKind.BodyBranch, OtherPort = -1, Seg = tSeg, SMm = tS, AlongMm = tAlong });
+                        attached++;
+                    }
                 }
+                if (attached > 0) _hostedPortKeys.Add(PortKey(top.run.Id, top.port));
                 return;
             }
 
@@ -424,13 +549,24 @@ namespace OFluid
                 Conflicts.Add(new CheckIssue { Code = "CONFLICT", Severity = CheckSeverity.Error, RunId = aId, OtherRunId = bId, PointMm = pt, Message = msg });
             }
 
-            // Port-to-port conflicts
+            // Port-to-port conflicts via spatial grid
             for (int i = 0; i < ports.Count; i++)
             {
-                for (int j = i + 1; j < ports.Count; j++)
+                var a = ports[i];
+                var nearPorts = QueryPortIndices(a.pt, TolMm);
+                for (int ni = 0; ni < nearPorts.Count; ni++)
                 {
-                    var a = ports[i]; var b = ports[j];
+                    int j = nearPorts[ni];
+                    if (j <= i) continue;
+                    var b = ports[j];
                     if (a.run == b.run || a.pt.DistTo(b.pt) > TolMm) continue;
+
+                    // Skip valid resolved pairs (e.g. opposite cross-family duct take-offs hosted on the same main, or bullhead attachments)
+                    var caConn = GetConn(a.run.Id, a.port);
+                    var cbConn = GetConn(b.run.Id, b.port);
+                    if (caConn?.Other == b.run || cbConn?.Other == a.run) continue;
+                    if (caConn != null && cbConn != null && caConn.Other != null && caConn.Other == cbConn.Other) continue;
+
                     bool riser = IsRiser(a.run.PortEvt(a.port)) || IsRiser(b.run.PortEvt(b.port));
                     if (!SameSystem(a.run, b.run))
                         AddConflict(a.run.Id, b.run.Id, a.pt, $"System mismatch ({a.run.System} touches {b.run.System}).");
@@ -441,12 +577,14 @@ namespace OFluid
                 }
             }
 
-            // Port-to-body conflicts
+            // Port-to-body conflicts via spatial grid
             foreach (var p in ports)
             {
                 bool riser = IsRiser(p.run.PortEvt(p.port));
-                foreach (var q in Runs)
+                var cand = QueryRunIndices(p.pt.X - TolMm, p.pt.Y - TolMm, p.pt.X + TolMm, p.pt.Y + TolMm);
+                foreach (var ri in cand)
                 {
+                    var q = Runs[ri];
                     if (q == p.run || q.IsFlex || !q.Near(p.pt, TolMm)) continue;
                     if (q.PortPt(0).DistTo(p.pt) <= TolMm || q.PortPt(1).DistTo(p.pt) <= TolMm) continue;
                     if (q.Project(p.pt, out _, out _, out _) > TolMm) continue;
@@ -462,6 +600,7 @@ namespace OFluid
 
         public List<CheckIssue> FindIssues(double nearMissMaxMm = 50.0)
         {
+            EnsureConflicts();
             var issues = new List<CheckIssue>();
             issues.AddRange(Conflicts);
 
@@ -499,15 +638,31 @@ namespace OFluid
                 }
             }
 
-            // Collinear overlapping segments (same system & compatible level)
+            // Collinear overlapping segments (same-system and cross-system with vertical envelope check)
             for (int i = 0; i < Runs.Count; i++)
             {
                 var a = Runs[i];
-                for (int j = i + 1; j < Runs.Count; j++)
+                double padA = (a.WidthMm * 0.5 + a.InsulationMm) + (_maxRunWidthMm * 0.5 + _maxInsMm) + TolMm;
+                var cand = QueryRunIndices(a.MinX - padA, a.MinY - padA, a.MaxX + padA, a.MaxY + padA);
+                for (int ci = 0; ci < cand.Count; ci++)
                 {
+                    int j = cand[ci];
+                    if (j <= i) continue;
                     var b = Runs[j];
-                    if (!SameSystem(a, b) || !LevelCompatible(a, b, false)) continue;
-                    double latTol = Math.Min(Math.Max(10, a.WidthMm), Math.Max(10, b.WidthMm)) * 0.25 + TolMm;
+                    bool sameSys = SameSystem(a, b);
+                    bool bothElev = a.CenterElevMm.HasValue && b.CenterElevMm.HasValue;
+                    if (bothElev)
+                    {
+                        double aHalf = a.HeightMm * 0.5 + a.InsulationMm;
+                        double bHalf = b.HeightMm * 0.5 + b.InsulationMm;
+                        double aBot = a.CenterElevMm.Value - aHalf, aTop = a.CenterElevMm.Value + aHalf;
+                        double bBot = b.CenterElevMm.Value - bHalf, bTop = b.CenterElevMm.Value + bHalf;
+                        if (aBot >= bTop - 1.0 || bBot >= aTop - 1.0) continue;
+                    }
+                    double latTol = !sameSys && bothElev
+                        ? (a.WidthMm * 0.5 + a.InsulationMm) + (b.WidthMm * 0.5 + b.InsulationMm) - 1.0
+                        : Math.Min(Math.Max(10, a.WidthMm), Math.Max(10, b.WidthMm)) * 0.25 + TolMm;
+                    if (latTol < TolMm) latTol = TolMm;
                     bool found = false;
                     for (int sa = 0; sa < a.N - 1 && !found; sa++)
                     {
@@ -530,7 +685,11 @@ namespace OFluid
                             if (ov > TolMm * 5.0)
                             {
                                 var mid = a0 + ua * ((ov0 + ov1) * 0.5);
-                                issues.Add(new CheckIssue { Code = "OVERLAP", Severity = CheckSeverity.Error, RunId = a.Id, OtherRunId = b.Id, PointMm = mid, Message = $"Collinear overlap ({ov:0} mm) between {a.Id} and {b.Id} ({a.System})." });
+                                var sev = (sameSys || bothElev) ? CheckSeverity.Error : CheckSeverity.Warning;
+                                string msg = sameSys
+                                    ? $"Collinear overlap ({ov:0} mm) between {a.Id} and {b.Id} ({a.System})."
+                                    : $"Cross-system collinear overlap ({ov:0} mm) between {a.Id} ({a.System}) and {b.Id} ({b.System}).";
+                                issues.Add(new CheckIssue { Code = "OVERLAP", Severity = sev, RunId = a.Id, OtherRunId = b.Id, PointMm = mid, Message = msg });
                                 found = true;
                             }
                         }
@@ -538,35 +697,62 @@ namespace OFluid
                 }
             }
 
-            // Near-misses and open ends (free ports with VEvt.None)
+            // Near-misses, branches stopping at duct walls, and open ends (free ports with VEvt.None)
+            double queryRad = Math.Max(nearMissMaxMm, _maxRunWidthMm * 0.5 + 15.0);
             foreach (var p in Runs)
             {
                 for (int port = 0; port < 2; port++)
                 {
                     if (GetConn(p.Id, port) != null || p.PortEvt(port) != VEvt.None) continue;
+                    if (_hostedPortKeys.Contains(PortKey(p.Id, port))) continue;
                     var pt = p.PortPt(port);
+                    var pOut = p.PortOut(port);
                     double bestGap = double.MaxValue;
                     GraphRun bestRun = null;
-                    foreach (var q in Runs)
+                    double bestWallErr = double.MaxValue;
+                    GraphRun bestWallRun = null;
+
+                    var cand = QueryRunIndices(pt.X - queryRad, pt.Y - queryRad, pt.X + queryRad, pt.Y + queryRad);
+                    foreach (var ri in cand)
                     {
+                        var q = Runs[ri];
                         if (q == p || !SameSystem(p, q) || !LevelCompatible(p, q, false)) continue;
-                        if (!q.Near(pt, nearMissMaxMm)) continue;
-                        if (InlineFamilyOk(p, q))
+                        if (q.Near(pt, nearMissMaxMm))
                         {
-                            for (int j = 0; j < 2; j++)
+                            if (InlineFamilyOk(p, q))
                             {
-                                double d = q.PortPt(j).DistTo(pt);
+                                for (int j = 0; j < 2; j++)
+                                {
+                                    double d = q.PortPt(j).DistTo(pt);
+                                    if (d > TolMm && d <= nearMissMaxMm && d < bestGap) { bestGap = d; bestRun = q; }
+                                }
+                            }
+                            if (!q.IsFlex && BranchFamilyOk(p, q))
+                            {
+                                double d = q.Project(pt, out _, out _, out _);
                                 if (d > TolMm && d <= nearMissMaxMm && d < bestGap) { bestGap = d; bestRun = q; }
                             }
                         }
-                        if (!q.IsFlex && BranchFamilyOk(p, q))
+                        if (q.IsDuct && !q.IsFlex && q.WidthMm > TolMm * 4.0 && BranchFamilyOk(p, q) && q.Near(pt, q.WidthMm * 0.5 + 15.0))
                         {
-                            double d = q.Project(pt, out _, out _, out _);
-                            if (d > TolMm && d <= nearMissMaxMm && d < bestGap) { bestGap = d; bestRun = q; }
+                            double d = q.Project(pt, out int seg, out double s, out _);
+                            if (seg >= 0 && seg < q.N - 1)
+                            {
+                                double segLen = q.PtsMm[seg].DistTo(q.PtsMm[seg + 1]);
+                                double wallErr = Math.Abs(d - q.WidthMm * 0.5);
+                                var segDir = (q.PtsMm[seg + 1] - q.PtsMm[seg]).Norm();
+                                if (s > TolMm && s < segLen - TolMm && wallErr <= 15.0 && Math.Abs(pOut.Dot(segDir)) < 0.85 && wallErr < bestWallErr)
+                                {
+                                    bestWallErr = wallErr;
+                                    bestWallRun = q;
+                                }
+                            }
                         }
                     }
                     if (bestRun != null)
                         issues.Add(new CheckIssue { Code = "NEAR-MISS", Severity = CheckSeverity.Warning, RunId = p.Id, OtherRunId = bestRun.Id, PointMm = pt, Message = $"Near-miss gap ({bestGap:0.#} mm) from {p.Id} to {bestRun.Id}." });
+                    else if (bestWallRun != null)
+                        issues.Add(new CheckIssue { Code = "NEAR-MISS", Severity = CheckSeverity.Warning, RunId = p.Id, OtherRunId = bestWallRun.Id, PointMm = pt, Message = $"Branch {p.Id} stops at duct wall of {bestWallRun.Id} ({bestWallRun.WidthMm:0} mm wide) instead of centreline." });
                     else
                         issues.Add(new CheckIssue { Code = "OPEN", Severity = CheckSeverity.Info, RunId = p.Id, PointMm = pt, Message = $"Open end on {p.System} {p.SizeKey} ({p.Id})." });
                 }

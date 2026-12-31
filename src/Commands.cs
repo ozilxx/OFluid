@@ -418,7 +418,8 @@ namespace OFluid
             var runId = ObjectId.Null;
             int keep = 0;
             var otherLevel = ObjectId.Null;
-            string elBanner = data.Elevation.HasValue ? $" | {LevelModel.NormalizeRef(data.ElevRef, fam.IsDuct)} {LevelModel.FormatElev(data.Elevation.Value, data.ElevRef)}" : "";
+            string normRef = LevelModel.NormalizeRef(data.ElevRef, fam.IsDuct);
+            string elBanner = data.Elevation.HasValue ? $" | {normRef} {LevelModel.FormatElev(data.Elevation.Value, normRef)}" : "";
             string insBanner = data.InsulationMm > 0 ? $" | INS {data.InsulationMm:0} mm" : "";
             Msg($"OFluid [{UnitScale.Label(unit)}]: {Systems.Get(data.System)} - {fam.ShortName} {data.SizeKey} | Justify {s.Justification}{(s.WallOffsetMm != 0 ? $" +{s.WallOffsetMm:0} mm" : "")}{elBanner}{insBanner}");
 
@@ -1011,7 +1012,8 @@ namespace OFluid
             if (p == null) { tr.Commit(); return; }
             var fam = Catalog.Get(p.Data.FamilyId);
             double lenM = p.Length * b.MmPerUnit / 1000.0;
-            string el = p.Data.Elevation.HasValue ? $"{p.Data.ElevRef} {p.Data.Elevation.Value:+0.00;-0.00;0.00} m" : "unset";
+            string eRef = LevelModel.NormalizeRef(p.Data.ElevRef, fam?.IsDuct ?? false);
+            string el = p.Data.Elevation.HasValue ? $"{eRef} {LevelModel.FormatElev(p.Data.Elevation.Value, eRef)} m" : "unset";
             Msg($"Run {p.H}: {Systems.Get(p.Data.System)} | {fam?.ShortName ?? p.Data.FamilyId} {p.Data.SizeKey}" +
                 $" | L={lenM:0.00} m | El={el} | Slope={p.Data.Slope:0.##}% | Ins={p.Data.InsulationMm:0} mm" +
                 $" | Align={p.Data.Align} | Miter={p.Data.MiteredElbow} | Valves={p.Data.Valves.Count} | Unit={UnitScale.Label(b.Unit)}");

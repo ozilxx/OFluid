@@ -9,15 +9,15 @@
   "tagPrefix": "uPVC Ø",
   "eccentricReducer": false,
   "sizes": [
-    { "key": "32",  "label": "32",  "od": 32,  "fitOd": 38,  "e90": 49.6, "e45": 30.4,  "teeRun": 47.5,  "teeBranch": 59,    "yRun": 47.9,  "yBranch": 63,    "red": 50 },
-    { "key": "40",  "label": "40",  "od": 40,  "fitOd": 46,  "e90": 61,   "e45": 36,    "teeRun": 57,    "teeBranch": 67,    "yRun": 58,    "yBranch": 75,    "red": 54 },
-    { "key": "50",  "label": "50",  "od": 50,  "fitOd": 58,  "e90": 77,   "e45": 42.2,  "teeRun": 70,    "teeBranch": 78,    "yRun": 71,    "yBranch": 89,    "red": 60 },
-    { "key": "63",  "label": "63",  "od": 63,  "fitOd": 71,  "e90": 95,   "e45": 50.8,  "teeRun": 82,    "teeBranch": 90,    "yRun": 88.7,  "yBranch": 115,   "red": 68 },
-    { "key": "75",  "label": "75",  "od": 75,  "fitOd": 84,  "e90": 113,  "e45": 59.8,  "teeRun": 94.5,  "teeBranch": 102.5, "yRun": 101.7, "yBranch": 132.8, "red": 75 },
-    { "key": "90",  "label": "90",  "od": 90,  "fitOd": 100, "e90": 128,  "e45": 68.5,  "teeRun": 108,   "teeBranch": 125,   "yRun": 119,   "yBranch": 157.3, "red": 84 },
-    { "key": "110", "label": "110", "od": 110, "fitOd": 122, "e90": 148,  "e45": 79.5,  "teeRun": 122,   "teeBranch": 145,   "yRun": 141.2, "yBranch": 190.3, "red": 96 },
-    { "key": "160", "label": "160", "od": 160, "fitOd": 175, "e90": 220,  "e45": 120.3, "teeRun": 173.4, "teeBranch": 205,   "yRun": 198.5, "yBranch": 265.5, "red": 126 },
-    { "key": "200", "label": "200", "od": 200, "fitOd": 220, "e90": 270,  "e45": 148,   "teeRun": 215,   "teeBranch": 250,   "yRun": 245,   "yBranch": 325,   "red": 150 }
+    { "key": "32",  "label": "32",  "od": 32,  "fitOd": 38,  "e90": 49.6, "e45": 30.4,  "teeRun": 47.5,  "teeBranch": 59,    "yRun": 47.9,  "yBranch": 63,    "red": 50, "wallMm": 1.8 },
+    { "key": "40",  "label": "40",  "od": 40,  "fitOd": 46,  "e90": 61,   "e45": 36,    "teeRun": 57,    "teeBranch": 67,    "yRun": 58,    "yBranch": 75,    "red": 54, "wallMm": 1.8 },
+    { "key": "50",  "label": "50",  "od": 50,  "fitOd": 58,  "e90": 77,   "e45": 42.2,  "teeRun": 70,    "teeBranch": 78,    "yRun": 71,    "yBranch": 89,    "red": 60, "wallMm": 1.8 },
+    { "key": "63",  "label": "63",  "od": 63,  "fitOd": 71,  "e90": 95,   "e45": 50.8,  "teeRun": 82,    "teeBranch": 90,    "yRun": 88.7,  "yBranch": 115,   "red": 68, "wallMm": 2.0 },
+    { "key": "75",  "label": "75",  "od": 75,  "fitOd": 84,  "e90": 113,  "e45": 59.8,  "teeRun": 94.5,  "teeBranch": 102.5, "yRun": 101.7, "yBranch": 132.8, "red": 75, "wallMm": 2.2 },
+    { "key": "90",  "label": "90",  "od": 90,  "fitOd": 100, "e90": 128,  "e45": 68.5,  "teeRun": 108,   "teeBranch": 125,   "yRun": 119,   "yBranch": 157.3, "red": 84, "wallMm": 2.7 },
+    { "key": "110", "label": "110", "od": 110, "fitOd": 122, "e90": 148,  "e45": 79.5,  "teeRun": 122,   "teeBranch": 145,   "yRun": 141.2, "yBranch": 190.3, "red": 96, "wallMm": 3.2 },
+    { "key": "160", "label": "160", "od": 160, "fitOd": 175, "e90": 220,  "e45": 120.3, "teeRun": 173.4, "teeBranch": 205,   "yRun": 198.5, "yBranch": 265.5, "red": 126, "wallMm": 4.0 },
+    { "key": "200", "label": "200", "od": 200, "fitOd": 220, "e90": 270,  "e45": 148,   "teeRun": 215,   "teeBranch": 250,   "yRun": 245,   "yBranch": 325,   "red": 150, "wallMm": 4.9 }
   ],
   "reducers": [
     { "big": "50",  "small": "32",  "len": 60 },

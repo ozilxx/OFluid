@@ -12,7 +12,7 @@ try {
     New-Item -ItemType Directory -Force (Join-Path $bundle 'Contents') | Out-Null
     Copy-Item (Join-Path (Join-Path $root 'bundle') 'PackageContents.xml') $bundle
 
-    $map = @{ 'net48' = 'net48'; 'net8.0-windows' = 'net8' }
+    $map = @{ 'net48' = 'net48'; 'net8.0-windows' = 'net8'; 'net10.0-windows' = 'net10' }
     foreach ($tfm in $map.Keys) {
         $src = Join-Path (Join-Path (Join-Path $root 'bin') 'Release') $tfm
         $dst = Join-Path (Join-Path $bundle 'Contents') $map[$tfm]

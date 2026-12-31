@@ -34,7 +34,7 @@ namespace OFluid
                 try { Palette.ShowOnStartup(); } catch (System.Exception ex) { Log("palette: " + ex); }
                 Log("init: done");
                 var ed = AcApp.DocumentManager.MdiActiveDocument?.Editor;
-                ed?.WriteMessage($"\nOFluid 2.1 by Ozil - {Catalog.Families.Count} catalogues, {ValveCatalog.All.Count} valves loaded. Type OFLUID for the palette, OFDRAW to draw, OFBOQ for quantities.");
+                ed?.WriteMessage($"\nOFluid 2.2 by Ozil - {Catalog.Families.Count} catalogues, {ValveCatalog.All.Count} valves loaded. Type OFLUID for the palette, OFDRAW to draw, OFBOQ for quantities.");
                 if (!string.IsNullOrEmpty(Catalog.LoadReport)) ed?.WriteMessage("\nOFluid catalogue notes: " + Catalog.LoadReport);
             }
             catch (System.Exception ex)

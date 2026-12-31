@@ -14,16 +14,35 @@ namespace OFluid
             string dflt = isDuct ? "BOD" : "BOP";
             if (string.IsNullOrWhiteSpace(r)) return dflt;
             string u = r.Trim().ToUpperInvariant();
+            if (isDuct)
+            {
+                return u switch
+                {
+                    "BOD" or "BOP" or "IL" => "BOD",
+                    "COD" or "COP" => "COD",
+                    "TOD" or "TOP" => "TOD",
+                    _ => "BOD",
+                };
+            }
             return u switch
             {
-                "BOD" => "BOD",
-                "COD" => "COD",
-                "TOD" => "TOD",
-                "BOP" => "BOP",
-                "COP" => "COP",
-                "TOP" => "TOP",
+                "BOP" or "BOD" => "BOP",
+                "COP" or "COD" => "COP",
+                "TOP" or "TOD" => "TOP",
                 "IL" => "IL",
-                _ => dflt,
+                _ => "BOP",
+            };
+        }
+
+        /// <summary>Preserves any valid elevation ref (BOD/COD/TOD/BOP/COP/TOP/IL) regardless of pipe/duct context.</summary>
+        public static string SanitizeRef(string r, string fallback = "BOD")
+        {
+            if (string.IsNullOrWhiteSpace(r)) return fallback;
+            string u = r.Trim().ToUpperInvariant();
+            return u switch
+            {
+                "BOD" or "COD" or "TOD" or "BOP" or "COP" or "TOP" or "IL" => u,
+                _ => fallback,
             };
         }
 
@@ -77,6 +96,19 @@ namespace OFluid
             double c = ToCenterMm(elevM, elevRef, heightMm, wallMm);
             double half = Math.Max(0, heightMm) * 0.5 + Math.Max(0, insMm);
             return (c - half, c, c + half);
+        }
+
+        public enum CrossingRelation { None = 0, AClearOverB = 1, BClearOverA = 2, Clash = 3 }
+
+        /// <summary>Compares two vertical envelopes (bottom, center, top) in mm to decide over/under clearance vs clash.</summary>
+        public static CrossingRelation CompareCrossingEnvelopes(
+            (double bottomMm, double centerMm, double topMm) a,
+            (double bottomMm, double centerMm, double topMm) b,
+            double minClearMm = 0.0)
+        {
+            if (a.bottomMm >= b.topMm + minClearMm - 1e-6) return CrossingRelation.AClearOverB;
+            if (b.bottomMm >= a.topMm + minClearMm - 1e-6) return CrossingRelation.BClearOverA;
+            return CrossingRelation.Clash;
         }
     }
 }

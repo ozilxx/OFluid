@@ -71,21 +71,17 @@ namespace OFluid
 
         public static void Load(string folder)
         {
-            try
-            {
-                var path = Path.Combine(folder ?? ".", "duct_gauges.json");
-                if (!File.Exists(path)) return;
-                var loaded = JsonSerializer.Deserialize<DuctGaugeSchedule>(
-                    File.ReadAllText(path),
-                    new JsonSerializerOptions { ReadCommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
-                if (loaded == null) return;
-                if (loaded.DensityKgM3 <= 0) loaded.DensityKgM3 = 7850;
-                if (loaded.WasteFactor <= 0) loaded.WasteFactor = 1.0;
-                if (loaded.Rect == null || loaded.Rect.Count == 0) loaded.Rect = DuctGaugeSchedule.CreateDefault().Rect;
-                if (loaded.Round == null || loaded.Round.Count == 0) loaded.Round = DuctGaugeSchedule.CreateDefault().Round;
-                Current = loaded;
-            }
-            catch { }
+            var path = Path.Combine(folder ?? ".", "duct_gauges.json");
+            if (!File.Exists(path)) return;
+            var loaded = JsonSerializer.Deserialize<DuctGaugeSchedule>(
+                File.ReadAllText(path),
+                new JsonSerializerOptions { ReadCommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+            if (loaded == null) throw new InvalidDataException("duct_gauges.json is empty or invalid.");
+            if (loaded.DensityKgM3 <= 0) loaded.DensityKgM3 = 7850;
+            if (loaded.WasteFactor <= 0) loaded.WasteFactor = 1.0;
+            if (loaded.Rect == null || loaded.Rect.Count == 0) loaded.Rect = DuctGaugeSchedule.CreateDefault().Rect;
+            if (loaded.Round == null || loaded.Round.Count == 0) loaded.Round = DuctGaugeSchedule.CreateDefault().Round;
+            Current = loaded;
         }
 
         public static (int gauge, double thicknessMm, double kgPerM2) Lookup(Dims d)
@@ -261,9 +257,9 @@ namespace OFluid
             else
                 report.Add("Catalogs folder not found: " + dir);
 
-            try { LayerConfig.Load(dir); } catch (Exception ex) { report.Add("layers: " + ex.Message); }
+            try { LayerConfig.Reset(); LayerConfig.Load(dir); } catch (Exception ex) { report.Add("layers: " + ex.Message); }
             try { DuctGaugeCatalog.Reset(); DuctGaugeCatalog.Load(dir); } catch (Exception ex) { report.Add("duct_gauges: " + ex.Message); }
-            try { ValveCatalog.Load(dir); report.Add($"{ValveCatalog.All.Count} valve types"); }
+            try { ValveCatalog.Reset(); ValveCatalog.Load(dir); report.Add($"{ValveCatalog.All.Count} valve types"); }
             catch (Exception ex) { report.Add("valves: " + ex.Message); }
 
             // Upgrade-safe user override folder (%APPDATA%\OFluid\Catalogs)

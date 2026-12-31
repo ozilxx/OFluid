@@ -71,7 +71,8 @@ namespace OFluid
         public Dictionary<string, PathInfo> ByHandle = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, List<ObjectId>> Gens = new(StringComparer.OrdinalIgnoreCase);
         public List<string> Messages = new();
-        public RunGraph Graph;
+        RunGraph _graph;
+        public RunGraph Graph => _graph ??= BuildGraph(includeConflicts: false);
 
         public Batch(Database db, Transaction tr)
         {
@@ -98,10 +99,14 @@ namespace OFluid
                 }
                 catch { }
             }
-            RebuildGraph();
         }
 
-        public void RebuildGraph()
+        public void RebuildGraph(bool includeConflicts = false)
+        {
+            _graph = BuildGraph(includeConflicts);
+        }
+
+        RunGraph BuildGraph(bool includeConflicts)
         {
             var gRuns = new List<GraphRun>(Paths.Count);
             foreach (var p in Paths)
@@ -125,6 +130,7 @@ namespace OFluid
                     System = p.Data.System ?? "",
                     Discipline = sys.Discipline,
                     CenterElevMm = centerMm,
+                    InsulationMm = p.Data.InsulationMm,
                     IsFlex = p.Data.IsFlex,
                     StartEvt = p.Data.StartEvt,
                     EndEvt = p.Data.EndEvt,
@@ -132,7 +138,7 @@ namespace OFluid
                     VertTeeDistsMm = p.Data.Tees.Select(t => t.Dist).ToList(),
                 });
             }
-            Graph = RunGraph.Build(gRuns, Generator.TolMm);
+            return RunGraph.Build(gRuns, Generator.TolMm, includeConflicts: includeConflicts);
         }
 
         PathInfo Add(Polyline pl)

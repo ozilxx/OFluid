@@ -29,31 +29,23 @@ namespace OFluid
 
         public static void Load(string catalogFolder)
         {
-            try
-            {
-                var path = Path.Combine(catalogFolder ?? ".", "layers.json");
-                if (File.Exists(path))
-                {
-                    var loaded = JsonSerializer.Deserialize<LayerConfigModel>(
-                        File.ReadAllText(path),
-                        new JsonSerializerOptions { ReadCommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
-                    Current = loaded ?? new LayerConfigModel();
-                    if (string.IsNullOrWhiteSpace(Current.Pattern)) Current.Pattern = "OF-{DISC}-{SYS}";
-                    if (string.IsNullOrEmpty(Current.CenterSuffix)) Current.CenterSuffix = "-CL";
-                    if (string.IsNullOrEmpty(Current.TagSuffix)) Current.TagSuffix = "-TAG";
-                    if (string.IsNullOrEmpty(Current.PathSuffix)) Current.PathSuffix = "-PATH";
-                    if (string.IsNullOrEmpty(Current.InsulationSuffix)) Current.InsulationSuffix = "-INS";
-                    if (Current.Overrides == null) Current.Overrides = new(StringComparer.OrdinalIgnoreCase);
-                }
-                else
-                {
-                    Current = new LayerConfigModel();
-                }
-            }
-            catch
+            var path = Path.Combine(catalogFolder ?? ".", "layers.json");
+            if (!File.Exists(path))
             {
                 Current = new LayerConfigModel();
+                return;
             }
+            var loaded = JsonSerializer.Deserialize<LayerConfigModel>(
+                File.ReadAllText(path),
+                new JsonSerializerOptions { ReadCommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+            if (loaded == null) throw new InvalidDataException("layers.json is empty or invalid.");
+            if (string.IsNullOrWhiteSpace(loaded.Pattern)) loaded.Pattern = "OF-{DISC}-{SYS}";
+            if (string.IsNullOrEmpty(loaded.CenterSuffix)) loaded.CenterSuffix = "-CL";
+            if (string.IsNullOrEmpty(loaded.TagSuffix)) loaded.TagSuffix = "-TAG";
+            if (string.IsNullOrEmpty(loaded.PathSuffix)) loaded.PathSuffix = "-PATH";
+            if (string.IsNullOrEmpty(loaded.InsulationSuffix)) loaded.InsulationSuffix = "-INS";
+            if (loaded.Overrides == null) loaded.Overrides = new(StringComparer.OrdinalIgnoreCase);
+            Current = loaded;
         }
 
         public static void Reset() => Current = new LayerConfigModel();

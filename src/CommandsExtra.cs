@@ -95,7 +95,7 @@ namespace OFluid
             s.System = d.System;
             s.FamilyId = d.FamilyId;
             s.SizeKey = d.SizeKey;
-            s.ElevRef = string.IsNullOrEmpty(d.ElevRef) ? "BOD" : d.ElevRef;
+            s.ElevRef = LevelModel.NormalizeRef(d.ElevRef, Catalog.Get(d.FamilyId)?.IsDuct ?? false);
             s.Elevation = d.Elevation.HasValue ? LevelModel.FormatElev(d.Elevation.Value, s.ElevRef) : "";
             s.Slope = d.Slope;
             s.InsulationMm = d.InsulationMm;
@@ -337,8 +337,8 @@ namespace OFluid
                 return;
             }
 
-            // Auto: inspect all runs with Elevation set (using normalized centerline elevation)
-            int total = 0;
+            // Auto: inspect all runs with Elevation set using full vertical envelopes (incl. insulation and wall thickness)
+            int total = 0, clashes = 0;
             using (Doc.LockDocument())
             using (var tr = Doc.Database.TransactionManager.StartTransaction())
             {
@@ -354,28 +354,55 @@ namespace OFluid
                         p.Data.Write(ent);
                     }
                 }
-                double? CenterMm(PathInfo p) =>
+                (double bottomMm, double centerMm, double topMm)? EnvelopeMm(PathInfo p) =>
                     p.Data.Elevation.HasValue && p.D != null
-                        ? LevelModel.ToCenterMm(p.Data.Elevation.Value, LevelModel.NormalizeRef(p.Data.ElevRef, p.D.Fam.IsDuct), p.D.H, p.D.WallMm)
+                        ? LevelModel.VerticalEnvelopeMm(p.Data.Elevation.Value, LevelModel.NormalizeRef(p.Data.ElevRef, p.D.Fam.IsDuct), p.D.H, p.Data.InsulationMm, p.D.WallMm)
                         : null;
                 for (int i = 0; i < b.Paths.Count; i++)
                 {
-                    var ca = CenterMm(b.Paths[i]);
-                    if (!ca.HasValue) continue;
+                    var ea = EnvelopeMm(b.Paths[i]);
+                    if (!ea.HasValue) continue;
                     for (int j = i + 1; j < b.Paths.Count; j++)
                     {
-                        var cc = CenterMm(b.Paths[j]);
-                        if (!cc.HasValue) continue;
-                        if (Math.Abs(ca.Value - cc.Value) < 10.0) continue;
-                        var upper = ca.Value > cc.Value ? b.Paths[i] : b.Paths[j];
-                        var lower = upper == b.Paths[i] ? b.Paths[j] : b.Paths[i];
-                        total += ApplyBreakPair(tr, b, upper, lower);
+                        var eb = EnvelopeMm(b.Paths[j]);
+                        if (!eb.HasValue) continue;
+                        var rel = LevelModel.CompareCrossingEnvelopes(ea.Value, eb.Value);
+                        if (rel == LevelModel.CrossingRelation.AClearOverB)
+                            total += ApplyBreakPair(tr, b, b.Paths[i], b.Paths[j]);
+                        else if (rel == LevelModel.CrossingRelation.BClearOverA)
+                            total += ApplyBreakPair(tr, b, b.Paths[j], b.Paths[i]);
+                        else if (HasPlanCrossing(b, b.Paths[i], b.Paths[j]))
+                            clashes++;
                     }
                 }
                 tr.Commit();
             }
             Engine.Process(Doc);
-            Msg($"Auto-break applied {total} crossing(s) based on normalized centerline elevations.");
+            Msg($"Auto-break applied {total} crossing(s) using vertical envelopes{(clashes > 0 ? $" ({clashes} vertical clash(es) skipped - envelopes overlap)" : "")}.");
+        }
+
+        static bool HasPlanCrossing(Batch b, PathInfo a, PathInfo c)
+        {
+            if (a == null || c == null) return false;
+            for (int su = 0; su < a.N - 1; su++)
+            {
+                var u0 = a.Pts[su]; var u1 = a.Pts[su + 1];
+                var ud = u1 - u0;
+                double mU = Math.Min(0.05, (5.0 * b.Scale) / Math.Max(ud.Length, 1e-6));
+                for (int sl = 0; sl < c.N - 1; sl++)
+                {
+                    var l0 = c.Pts[sl]; var l1 = c.Pts[sl + 1];
+                    var ld = l1 - l0;
+                    double mL = Math.Min(0.05, (5.0 * b.Scale) / Math.Max(ld.Length, 1e-6));
+                    double den = ud.X * ld.Y - ud.Y * ld.X;
+                    if (Math.Abs(den) < 1e-8) continue;
+                    var w = l0 - u0;
+                    double tu = (w.X * ld.Y - w.Y * ld.X) / den;
+                    double tl = (w.X * ud.Y - w.Y * ud.X) / den;
+                    if (tu > mU && tu < 1.0 - mU && tl > mL && tl < 1.0 - mL) return true;
+                }
+            }
+            return false;
         }
 
         static int ApplyBreakPair(Transaction tr, Batch b, PathInfo upper, PathInfo lower)
@@ -778,8 +805,9 @@ namespace OFluid
         {
             try
             {
-                var v = Ed.GetCurrentView();
-                v.CenterPoint = new Point2d(centerMm.X * uScale, centerMm.Y * uScale);
+                using var v = Ed.GetCurrentView();
+                v.Target = new Point3d(centerMm.X * uScale, centerMm.Y * uScale, v.Target.Z);
+                v.CenterPoint = Point2d.Origin;
                 double sz = boxMm * uScale;
                 v.Height = sz;
                 v.Width = sz * 1.4;
@@ -788,11 +816,12 @@ namespace OFluid
             catch { }
         }
 
-        /// <summary>Layer-based grey architecture background prep (supports xrefs via VISRETAIN=1 and save/reopen restore).</summary>
+        /// <summary>Layer-based grey architecture background prep (supports xrefs via VISRETAIN=1, colour books, and save/reopen restore).</summary>
         [CommandMethod("OFGREY", CommandFlags.Modal)]
         public void GreyArchitecture()
         {
             const string BackupKey = "OFLUID_GREY_BACKUP";
+            const string MetaVisretain = "META:VISRETAIN";
             var kr = Ed.GetKeywords(new PromptKeywordOptions("\nGrey architecture [Apply/Restore/Status] <Apply>: ", "Apply Restore Status") { AllowNone = true });
             if (kr.Status == PromptStatus.Cancel) return;
             string mode = kr.Status == PromptStatus.OK ? kr.StringResult : "Apply";
@@ -805,7 +834,13 @@ namespace OFluid
                 else
                 {
                     var xr = (Xrecord)tr.GetObject(nod.GetAt(BackupKey), OpenMode.ForRead);
-                    int cnt = xr.Data?.AsArray().Length ?? 0;
+                    int cnt = 0;
+                    using (var rb = xr.Data)
+                    {
+                        if (rb != null)
+                            foreach (var tv in rb.AsArray())
+                                if (tv.Value is string row && !row.StartsWith("META:", StringComparison.OrdinalIgnoreCase)) cnt++;
+                    }
                     Msg($"OFGREY: active ({cnt} backed-up layer(s)).");
                 }
                 tr.Commit();
@@ -815,6 +850,7 @@ namespace OFluid
             if (mode == "Restore")
             {
                 int restored = 0;
+                bool? savedVisretain = null;
                 using (Doc.LockDocument())
                 using (var tr = Doc.Database.TransactionManager.StartTransaction())
                 {
@@ -822,7 +858,8 @@ namespace OFluid
                     if (!nod.Contains(BackupKey)) { Msg("OFGREY: no backup found to restore."); tr.Commit(); return; }
                     var xr = (Xrecord)tr.GetObject(nod.GetAt(BackupKey), OpenMode.ForRead);
                     var lt = (LayerTable)tr.GetObject(Doc.Database.LayerTableId, OpenMode.ForRead);
-                    var remainingValues = new List<TypedValue>();
+                    var remainingLayerValues = new List<TypedValue>();
+                    TypedValue? metaVisTv = null;
                     using (var rb = xr.Data)
                     {
                         if (rb != null)
@@ -834,28 +871,54 @@ namespace OFluid
                                 if (bar <= 0) continue;
                                 string layerName = row.Substring(0, bar);
                                 string spec = row.Substring(bar + 1);
-                                if (!lt.Has(layerName)) { remainingValues.Add(tv); continue; }
+                                if (string.Equals(layerName, MetaVisretain, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    metaVisTv = tv;
+                                    savedVisretain = spec == "1";
+                                    continue;
+                                }
+                                if (!lt.Has(layerName)) { remainingLayerValues.Add(tv); continue; }
                                 var lr = (LayerTableRecord)tr.GetObject(lt[layerName], OpenMode.ForRead);
-                                if (spec.StartsWith("RGB:", StringComparison.OrdinalIgnoreCase))
+                                if (spec.StartsWith("BOOK:", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    var parts = spec.Substring(5).Split('\t');
+                                    Autodesk.AutoCAD.Colors.Color col = null;
+                                    if (parts.Length >= 2)
+                                    {
+                                        try { col = Autodesk.AutoCAD.Colors.Color.FromNames(parts[1], parts[0]); }
+                                        catch { col = null; }
+                                    }
+                                    if (col == null && parts.Length >= 3)
+                                    {
+                                        var rgb = parts[2].Split(',');
+                                        if (rgb.Length == 3 && byte.TryParse(rgb[0], out byte r) && byte.TryParse(rgb[1], out byte g) && byte.TryParse(rgb[2], out byte bl))
+                                            col = Autodesk.AutoCAD.Colors.Color.FromRgb(r, g, bl);
+                                    }
+                                    if (col != null) { lr.UpgradeOpen(); lr.Color = col; restored++; }
+                                    else remainingLayerValues.Add(tv);
+                                }
+                                else if (spec.StartsWith("RGB:", StringComparison.OrdinalIgnoreCase))
                                 {
                                     var rgb = spec.Substring(4).Split(',');
                                     if (rgb.Length == 3 && byte.TryParse(rgb[0], out byte r) && byte.TryParse(rgb[1], out byte g) && byte.TryParse(rgb[2], out byte bl))
                                     { lr.UpgradeOpen(); lr.Color = Autodesk.AutoCAD.Colors.Color.FromRgb(r, g, bl); restored++; }
-                                    else remainingValues.Add(tv);
+                                    else remainingLayerValues.Add(tv);
                                 }
                                 else if (spec.StartsWith("ACI:", StringComparison.OrdinalIgnoreCase) && short.TryParse(spec.Substring(4), out short aci))
                                 { lr.UpgradeOpen(); lr.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(Autodesk.AutoCAD.Colors.ColorMethod.ByAci, aci); restored++; }
-                                else remainingValues.Add(tv);
+                                else remainingLayerValues.Add(tv);
                             }
                         }
                     }
-                    if (remainingValues.Count > 0)
+                    if (remainingLayerValues.Count > 0)
                     {
+                        if (metaVisTv.HasValue) remainingLayerValues.Insert(0, metaVisTv.Value);
                         var xrW = (Xrecord)tr.GetObject(nod.GetAt(BackupKey), OpenMode.ForWrite);
-                        xrW.Data = new ResultBuffer(remainingValues.ToArray());
+                        xrW.Data = new ResultBuffer(remainingLayerValues.ToArray());
                     }
                     else
                     {
+                        if (savedVisretain.HasValue) Doc.Database.Visretain = savedVisretain.Value;
                         nod.UpgradeOpen();
                         var xrW = tr.GetObject(nod.GetAt(BackupKey), OpenMode.ForWrite);
                         nod.Remove(BackupKey);
@@ -864,12 +927,12 @@ namespace OFluid
                     tr.Commit();
                 }
                 Ed.Regen();
-                Msg($"OFGREY: restored {restored} layer colour(s).");
+                Msg($"OFGREY: restored {restored} layer colour(s){(savedVisretain.HasValue ? $" (VISRETAIN={(savedVisretain.Value ? 1 : 0)})" : "")}.");
                 return;
             }
 
             // Apply
-            int greyed = 0, hardCoded = 0;
+            int greyed = 0, hardCoded = 0, nestedHardCoded = 0;
             using (Doc.LockDocument())
             using (var tr = Doc.Database.TransactionManager.StartTransaction())
             {
@@ -907,18 +970,25 @@ namespace OFluid
                             ofLayers.Add(ge.Layer);
                 }
 
-                db.Visretain = true;
+                bool origVisretain = db.Visretain;
                 var lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
                 var greyLayerSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                var backupValues = new List<TypedValue>();
+                var backupValues = new List<TypedValue>
+                {
+                    new((int)DxfCode.Text, $"{MetaVisretain}|{(origVisretain ? "1" : "0")}"),
+                };
                 var greyCol = Autodesk.AutoCAD.Colors.Color.FromColorIndex(Autodesk.AutoCAD.Colors.ColorMethod.ByAci, 8);
                 foreach (ObjectId lid in lt)
                 {
                     var lr = (LayerTableRecord)tr.GetObject(lid, OpenMode.ForRead);
                     if (ofLayers.Contains(lr.Name)) continue;
-                    string spec = lr.Color.ColorMethod == Autodesk.AutoCAD.Colors.ColorMethod.ByColor
-                        ? $"RGB:{lr.Color.Red},{lr.Color.Green},{lr.Color.Blue}"
-                        : $"ACI:{lr.Color.ColorIndex}";
+                    string spec;
+                    if (!string.IsNullOrEmpty(lr.Color.BookName) && !string.IsNullOrEmpty(lr.Color.ColorName))
+                        spec = $"BOOK:{lr.Color.BookName}\t{lr.Color.ColorName}\t{lr.Color.Red},{lr.Color.Green},{lr.Color.Blue}";
+                    else if (lr.Color.ColorMethod == Autodesk.AutoCAD.Colors.ColorMethod.ByColor)
+                        spec = $"RGB:{lr.Color.Red},{lr.Color.Green},{lr.Color.Blue}";
+                    else
+                        spec = $"ACI:{lr.Color.ColorIndex}";
                     backupValues.Add(new TypedValue((int)DxfCode.Text, lr.Name + "|" + spec));
                     lr.UpgradeOpen();
                     lr.Color = greyCol;
@@ -926,8 +996,9 @@ namespace OFluid
                     greyed++;
                 }
 
-                if (backupValues.Count > 0)
+                if (greyed > 0)
                 {
+                    db.Visretain = true;
                     nod.UpgradeOpen();
                     var xr = new Xrecord { Data = new ResultBuffer(backupValues.ToArray()) };
                     nod.SetAt(BackupKey, xr);
@@ -936,19 +1007,38 @@ namespace OFluid
 
                 var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
                 var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+                var visitedBlocks = new HashSet<ObjectId>();
+                void ScanBlock(ObjectId btrId)
+                {
+                    if (btrId.IsNull || btrId.IsErased || !visitedBlocks.Add(btrId)) return;
+                    if (tr.GetObject(btrId, OpenMode.ForRead) is not BlockTableRecord btr) return;
+                    if (btr.Name.StartsWith("OF_", StringComparison.OrdinalIgnoreCase)) return;
+                    foreach (ObjectId nid in btr)
+                    {
+                        if (nid.IsNull || nid.IsErased) continue;
+                        if (tr.GetObject(nid, OpenMode.ForRead) is not Entity ne) continue;
+                        if (RunData.IsPath(ne) || RunData.GenOwner(ne) != null) continue;
+                        if (ne.ColorIndex != 256 && ne.ColorIndex != 0 &&
+                            (string.Equals(ne.Layer, "0", StringComparison.OrdinalIgnoreCase) || greyLayerSet.Contains(ne.Layer)))
+                            nestedHardCoded++;
+                        if (ne is BlockReference nbr) ScanBlock(nbr.BlockTableRecord);
+                    }
+                }
                 foreach (ObjectId eid in ms)
                 {
                     if (eid.IsNull || eid.IsErased) continue;
                     if (tr.GetObject(eid, OpenMode.ForRead) is not Entity ent) continue;
-                    if (!greyLayerSet.Contains(ent.Layer)) continue;
                     if (RunData.IsPath(ent) || RunData.GenOwner(ent) != null) continue;
-                    if (ent.ColorIndex != 256) hardCoded++;
+                    if (greyLayerSet.Contains(ent.Layer) && ent.ColorIndex != 256 && ent.ColorIndex != 0) hardCoded++;
+                    if (ent is BlockReference br) ScanBlock(br.BlockTableRecord);
                 }
                 tr.Commit();
             }
             Ed.Regen();
-            Msg($"OFGREY: set {greyed} layer(s) to ACI 8 (VISRETAIN=1, OFluid layers untouched)." +
-                (hardCoded > 0 ? $" Note: {hardCoded} entity/entities have hard-coded non-ByLayer colours." : ""));
+            string note = "";
+            if (hardCoded > 0 || nestedHardCoded > 0)
+                note = $" Note: {hardCoded} top-level and {nestedHardCoded} nested block entity/entities have hard-coded non-ByLayer colours.";
+            Msg($"OFGREY: set {greyed} layer(s) to ACI 8{(greyed > 0 ? " (VISRETAIN=1, OFluid layers untouched)." : ".")}{note}");
         }
 
         /// <summary>Bill of Quantities: lengths (m), duct area/gauge/weight (m2, kg), fittings (true A->B sizes), and valves to Excel .xlsx, AutoCAD Table, and/or UTF-8 CSV.</summary>
@@ -1017,36 +1107,55 @@ namespace OFluid
             string mode = ok.Status == PromptStatus.OK ? ok.StringResult : "Xlsx";
             if (mode == "None") return;
 
+            bool ConfirmOverwrite(string path)
+            {
+                if (!File.Exists(path)) return true;
+                var ow = Ed.GetKeywords(new PromptKeywordOptions($"\nFile already exists ({path}). Overwrite? [Yes/No] <No>: ", "Yes No") { AllowNone = true });
+                return ow.Status == PromptStatus.OK && ow.StringResult == "Yes";
+            }
+
+            string fallbackDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+
             if (mode is "Xlsx" or "All")
             {
-                var defXlsx = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "OFluid_BOQ.xlsx");
+                var defXlsx = BoqBuilder.BuildDefaultExportPath(Doc?.Name, fallbackDir, "xlsx");
                 var pr = Ed.GetString(new PromptStringOptions($"\nExcel .xlsx path <{defXlsx}>: ") { AllowSpaces = true });
                 if (pr.Status == PromptStatus.OK)
                 {
                     var path = string.IsNullOrWhiteSpace(pr.StringResult) ? defXlsx : pr.StringResult.Trim().Trim('"');
-                    try
+                    if (!ConfirmOverwrite(path))
+                        Msg("XLSX export skipped.");
+                    else
                     {
-                        XlsxWriter.Write(path, report.ToXlsxSheets());
-                        Msg("BOQ Excel workbook written to " + path);
+                        try
+                        {
+                            XlsxWriter.Write(path, report.ToXlsxSheets());
+                            Msg("BOQ Excel workbook written to " + path);
+                        }
+                        catch (System.Exception ex) { Msg("XLSX write failed: " + ex.Message); }
                     }
-                    catch (System.Exception ex) { Msg("XLSX write failed: " + ex.Message); }
                 }
             }
 
             if (mode is "CSV" or "All")
             {
-                var defPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "OFluid_BOQ.csv");
+                var defPath = BoqBuilder.BuildDefaultExportPath(Doc?.Name, fallbackDir, "csv");
                 var pr = Ed.GetString(new PromptStringOptions($"\nCSV file path <{defPath}>: ") { AllowSpaces = true });
                 if (pr.Status == PromptStatus.OK)
                 {
                     var path = string.IsNullOrWhiteSpace(pr.StringResult) ? defPath : pr.StringResult.Trim().Trim('"');
-                    try
+                    if (!ConfirmOverwrite(path))
+                        Msg("CSV export skipped.");
+                    else
                     {
-                        Directory.CreateDirectory(Path.GetDirectoryName(path) ?? ".");
-                        File.WriteAllText(path, report.ToCsv(), new UTF8Encoding(true));
-                        Msg("BOQ CSV (UTF-8 BOM) written to " + path);
+                        try
+                        {
+                            Directory.CreateDirectory(Path.GetDirectoryName(path) ?? ".");
+                            File.WriteAllText(path, report.ToCsv(), new UTF8Encoding(true));
+                            Msg("BOQ CSV (UTF-8 BOM) written to " + path);
+                        }
+                        catch (System.Exception ex) { Msg("CSV write failed: " + ex.Message); }
                     }
-                    catch (System.Exception ex) { Msg("CSV write failed: " + ex.Message); }
                 }
             }
 
