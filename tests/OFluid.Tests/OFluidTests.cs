@@ -44,6 +44,7 @@ namespace OFluid.Tests
 
             Assert.NotNull(Catalog.Resolve(Catalog.Get("PVCU"), "40"));
             Assert.NotNull(Catalog.Resolve(Catalog.Get("PVCU"), "200"));
+            Assert.True(Catalog.Resolve(Catalog.Get("PVCU"), "25").Custom);
             Assert.False(Catalog.Get("PVCU").EccentricReducer);
 
             Assert.NotNull(Catalog.Resolve(Catalog.Get("COPPER"), "12.7"));

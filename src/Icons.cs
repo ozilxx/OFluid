@@ -129,15 +129,21 @@ namespace OFluid
         /// <summary>Official Ozil Horizon O mark for AutoCAD Ribbon (frozen DrawingImage).</summary>
         public static ImageSource OzilMarkImage()
         {
-            var g = new DrawingGroup();
-            g.Children.Add(new GeometryDrawing(Brushes.Transparent, null, new RectangleGeometry(new Rect(0, 0, 164.8, 164.8))));
+            const double scale = 24.0 / 164.8;
+            var outer = new DrawingGroup();
+            outer.Children.Add(new GeometryDrawing(Brushes.Transparent, null, new RectangleGeometry(new Rect(0, 0, 24, 24))));
+
+            var mark = new DrawingGroup();
             var tr = new TransformGroup();
             tr.Children.Add(new TranslateTransform(0, 30.9));
-            g.Transform = tr;
-            g.Children.Add(new GeometryDrawing(OzilTheme.Text, null, Geometry.Parse(MarkSmallRingPath)));
-            g.Children.Add(new GeometryDrawing(OzilTheme.Text, null, new RectangleGeometry(new Rect(0, 67.935, 164.8, 7.0), 3.5, 3.5)));
-            g.Children.Add(new GeometryDrawing(OzilTheme.Claret, null, new EllipseGeometry(new Point(118.989, 71.435), 13.0, 13.0)));
-            var img = new DrawingImage(g);
+            tr.Children.Add(new ScaleTransform(scale, scale));
+            mark.Transform = tr;
+            mark.Children.Add(new GeometryDrawing(OzilTheme.Text, null, Geometry.Parse(MarkSmallRingPath)));
+            mark.Children.Add(new GeometryDrawing(OzilTheme.Text, null, new RectangleGeometry(new Rect(0, 67.935, 164.8, 7.0), 3.5, 3.5)));
+            mark.Children.Add(new GeometryDrawing(OzilTheme.Claret, null, new EllipseGeometry(new Point(118.989, 71.435), 13.0, 13.0)));
+            outer.Children.Add(mark);
+
+            var img = new DrawingImage(outer);
             img.Freeze();
             return img;
         }

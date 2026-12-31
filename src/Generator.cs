@@ -171,17 +171,52 @@ namespace OFluid
             public double LatOffset; // lateral offset between run centrelines (du)
         }
 
+        static bool IsRiser(VEvt e) => e == VEvt.Up || e == VEvt.Down || e == VEvt.Both;
+
+        /// <summary>Same-family, same-system run whose straight interior body passes through pt.</summary>
+        internal static PathInfo HostAt(Batch b, PathInfo self, Point2d pt, out int seg, out double s, out double along)
+        {
+            seg = -1; s = 0; along = 0;
+            if (self?.D == null) return null;
+            double tol = TolMm * b.Scale;
+            PathInfo best = null;
+            foreach (var q in b.Paths)
+            {
+                if (q == self || q.N < 2 || q.D == null || q.Data.IsFlex || !q.Near(pt, tol)) continue;
+                if (q.D.Fam.Id != self.D.Fam.Id || !string.Equals(q.Data.System, self.Data.System, StringComparison.OrdinalIgnoreCase)) continue;
+                if (q.PortPt(0).GetDistanceTo(pt) <= tol || q.PortPt(1).GetDistanceTo(pt) <= tol) continue;
+                if (q.Project(pt, out int k, out double t, out double a) > tol) continue;
+                if (t <= tol || t >= q.Pts[k].GetDistanceTo(q.Pts[k + 1]) - tol) continue;
+                if (q.Data.Tees.Any(v => Math.Abs(v.Dist * b.Scale - a) <= tol * 2)) continue;
+                if (best != null && !OwnsJunction(q, best)) continue;
+                best = q; seg = k; s = t; along = a;
+            }
+            return best;
+        }
+
         static Conn PortConn(Batch b, PathInfo p, int port)
         {
             double tol = TolMm * b.Scale;
             var pt = p.PortPt(port);
-            // 1. exact inline port match
+            // 1. exact inline port match (unless this junction lands on a matching host run's body -> Cross / paired branch)
+            Conn inline = null;
+            bool level = p.PortEvt(port) == VEvt.None;
             foreach (var q in b.Paths)
             {
                 if (q == p || q.N < 2 || !q.Near(pt, tol)) continue;
                 for (int j = 0; j < 2; j++)
-                    if (q.PortPt(j).GetDistanceTo(pt) <= tol)
-                        return new Conn { Other = q, Inline = true, OtherPort = j, LatOffset = 0 };
+                {
+                    if (q.PortPt(j).GetDistanceTo(pt) > tol) continue;
+                    var hit = new Conn { Other = q, Inline = true, OtherPort = j, LatOffset = 0 };
+                    if (level && IsRiser(q.PortEvt(j))) return hit;
+                    inline ??= hit;
+                }
+            }
+            if (inline != null)
+            {
+                int hk = -1; double hs = 0, ha = 0;
+                var host = level ? HostAt(b, p, pt, out hk, out hs, out ha) : null;
+                return host == null ? inline : new Conn { Other = host, Inline = false, Seg = hk, S = hs, Along = ha };
             }
             // 2. flush-edge inline duct transition (lateral offset = ±|w1-w2|/2)
             if (p.D != null && p.D.Fam.IsDuct)
@@ -414,7 +449,7 @@ namespace OFluid
             var straightAt = new bool[n];
             var arcT = new double[n];        // drawing units
             var defls = new double[n];
-            bool useMiter = D.Fam.IsRect && (p.Data.MiteredElbow || Settings.Current.DuctMitered);
+            bool useMiter = D.Fam.IsRect && p.Data.MiteredElbow;
 
             for (int i = 1; i < n - 1; i++)
             {
@@ -425,7 +460,7 @@ namespace OFluid
                 bool miterThis = useMiter && Math.Abs(Math.Abs(dd) - 90) <= 5;
                 var g = FittingGeo.ElbowGeom(D, dd, miterThis);
                 ce[i] = g.ce * S;
-                arcT[i] = (g.ce - g.hub) * S;
+                arcT[i] = miterThis ? 0 : (g.ce - g.hub) * S;
                 defls[i] = dd;
                 string role = miterThis ? "ELBOW-MITER" : Math.Abs(Math.Abs(dd) - 90) <= 5 ? "ELBOW-90" : Math.Abs(Math.Abs(dd) - 45) <= 5 ? "ELBOW-45" : "ELBOW";
                 if (miterThis)
@@ -512,8 +547,8 @@ namespace OFluid
                     double defl = Math.Round(Signed(tIn, tOut), 1);
                     bool bend = !(Math.Abs(defl) < 0.5 || Math.Abs(defl) > 179);
                     double elbowCEMm = 0, tMm = 0;
-                    bool miterJ = ownerRun.D.Fam.IsRect && (ownerRun.Data.MiteredElbow || Settings.Current.DuctMitered) && Math.Abs(Math.Abs(defl) - 90) <= 5;
-                    if (bend) { var g = FittingGeo.ElbowGeom(ownerRun.D, defl, miterJ); elbowCEMm = g.ce; tMm = g.ce - g.hub; }
+                    bool miterJ = ownerRun.D.Fam.IsRect && ownerRun.Data.MiteredElbow && Math.Abs(Math.Abs(defl) - 90) <= 5;
+                    if (bend) { var g = FittingGeo.ElbowGeom(ownerRun.D, defl, miterJ); elbowCEMm = g.ce; tMm = miterJ ? 0 : (g.ce - g.hub); }
                     clTrim[port] = tMm * S;
                     if (!bend && q.D.Key == D.Key) { seamless[port] = true; continue; }
                     if (owner)
@@ -526,7 +561,7 @@ namespace OFluid
                                 Insert(FittingGeo.ElbowKind(defl, true), D, () => FittingGeo.MiteredElbow(D, defl), pt, Ang(tIn), rKind);
                             else
                                 Insert(FittingGeo.ElbowKind(defl), D, () => FittingGeo.Elbow(D, defl), pt, Ang(tIn), rKind);
-                            CenterLine((pt - tIn * (tMm * S), Math.Tan(defl * Deg / 4)), (pt + tOut * (tMm * S), 0));
+                            if (tMm > 0) CenterLine((pt - tIn * (tMm * S), Math.Tan(defl * Deg / 4)), (pt + tOut * (tMm * S), 0));
                         }
                     }
                     else
@@ -573,6 +608,8 @@ namespace OFluid
                     if (p.PortPt(0).GetDistanceTo(pt) <= tol || p.PortPt(1).GetDistanceTo(pt) <= tol) continue;
                     if (p.Project(pt, out int seg, out double s, out double along) > tol) continue;
                     related.Add(r.Id);
+                    var rc = PortConn(b, r, port);
+                    if (rc == null || rc.Inline || rc.Other != p) continue;
                     if (p.Data.Tees.Any(t => Math.Abs(t.Dist * S - along) <= tol * 2)) continue;
                     var runDir = dirs[seg];
                     double ang = BranchAngle(ref runDir, r.PortOut(port));
@@ -587,7 +624,8 @@ namespace OFluid
                 if (usedHits.Contains(i)) continue;
                 var h1 = branchHits[i];
                 int pairIdx = -1;
-                if (!D.Fam.IsDuct && Math.Abs(Math.Abs(h1.ang) - 90) <= 5)
+                bool wye90 = Settings.Current.DrainageWye90 && sys.Discipline == "Drainage" && !D.Fam.IsDuct;
+                if (!D.Fam.IsDuct && !wye90 && Math.Abs(Math.Abs(h1.ang) - 90) <= 5)
                 {
                     for (int j = i + 1; j < branchHits.Count; j++)
                     {
@@ -778,7 +816,7 @@ namespace OFluid
                 var v = new List<(Point2d, double)> { (p.Pts[0] + dirs[0] * Math.Min(clTrim[0], lens[0]), 0) };
                 for (int i = 1; i < n - 1; i++)
                 {
-                    if (ce[i] <= 0) { v.Add((p.Pts[i], 0)); continue; }
+                    if (ce[i] <= 0 || arcT[i] <= 0) { v.Add((p.Pts[i], 0)); continue; }
                     v.Add((p.Pts[i] - dirs[i - 1] * arcT[i], Math.Tan(defls[i] * Deg / 4)));
                     v.Add((p.Pts[i] + dirs[i] * arcT[i], 0));
                 }

@@ -108,11 +108,55 @@ namespace OFluid
 
             DockPanel.SetDock(header, Dock.Top);
             root.Children.Add(header);
-            root.Children.Add(new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = _content });
+            var scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = _content };
+            scroll.Resources.Add(typeof(ScrollBar), BuildDarkScrollBarStyle());
+            root.Children.Add(scroll);
             Content = root;
 
             Settings.Changed += OnSettingsChanged;
             Unloaded += (s, e) => Settings.Changed -= OnSettingsChanged;
+        }
+
+        static Style BuildDarkScrollBarStyle()
+        {
+            const string xaml = @"
+<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
+                 xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'
+                 TargetType='ScrollBar'>
+  <Grid Background='#0A0A0A' Width='7'>
+    <Track x:Name='PART_Track' IsDirectionReversed='True' Focusable='False'>
+      <Track.DecreaseRepeatButton>
+        <RepeatButton Command='{x:Static ScrollBar.PageUpCommand}' Focusable='False' Opacity='0'/>
+      </Track.DecreaseRepeatButton>
+      <Track.IncreaseRepeatButton>
+        <RepeatButton Command='{x:Static ScrollBar.PageDownCommand}' Focusable='False' Opacity='0'/>
+      </Track.IncreaseRepeatButton>
+      <Track.Thumb>
+        <Thumb>
+          <Thumb.Template>
+            <ControlTemplate TargetType='Thumb'>
+              <Border x:Name='bar' Background='#2B2B2B' CornerRadius='3' Margin='1,2,1,2'/>
+              <ControlTemplate.Triggers>
+                <Trigger Property='IsMouseOver' Value='True'>
+                  <Setter TargetName='bar' Property='Background' Value='#6B655E'/>
+                </Trigger>
+                <Trigger Property='IsDragging' Value='True'>
+                  <Setter TargetName='bar' Property='Background' Value='#A39C93'/>
+                </Trigger>
+              </ControlTemplate.Triggers>
+            </ControlTemplate>
+          </Thumb.Template>
+        </Thumb>
+      </Track.Thumb>
+    </Track>
+  </Grid>
+</ControlTemplate>";
+            var style = new Style(typeof(ScrollBar));
+            style.Setters.Add(new Setter(Control.TemplateProperty, (ControlTemplate)System.Windows.Markup.XamlReader.Parse(xaml)));
+            style.Setters.Add(new Setter(FrameworkElement.WidthProperty, 7.0));
+            style.Setters.Add(new Setter(FrameworkElement.MinWidthProperty, 7.0));
+            style.Setters.Add(new Setter(Control.BackgroundProperty, OzilTheme.Bg));
+            return style;
         }
 
         void OnSettingsChanged()

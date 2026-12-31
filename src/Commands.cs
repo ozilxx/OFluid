@@ -349,8 +349,12 @@ namespace OFluid
             var s = Settings.Current;
             var fam = Catalog.Get(id) ?? Catalog.ForDiscipline(s.Discipline).FirstOrDefault();
             if (fam == null) return;
+            var prev = Catalog.Get(s.FamilyId);
+            bool changed = prev == null || !string.Equals(prev.Id, fam.Id, StringComparison.OrdinalIgnoreCase);
+            bool pipeToDuct = changed && fam.IsDuct && prev?.IsDuct != true;
             s.FamilyId = fam.Id;
-            if (Catalog.Resolve(fam, s.SizeKey) == null)
+            var resolvedSize = Catalog.Resolve(fam, s.SizeKey);
+            if (resolvedSize == null || (changed && resolvedSize.Custom) || pipeToDuct)
                 s.SizeKey = fam.IsRect ? "600x400" : fam.Shape == "round" ? "300" : (fam.Sizes.Count > 1 ? fam.Sizes[1].Key : fam.Sizes[0].Key);
             if (save) Settings.Save();
         }
@@ -420,6 +424,15 @@ namespace OFluid
                 data = d;
             }
 
+            bool OnOtherRunBody(Point3d wcs, ObjectId runAtPoint)
+            {
+                using var tr = db.TransactionManager.StartTransaction();
+                var b = new Batch(db, tr);
+                bool hit = Generator.HostAt(b, b.Find(runAtPoint), new Point2d(wcs.X, wcs.Y), out _, out _, out _) != null;
+                tr.Commit();
+                return hit;
+            }
+
             void StartOn(Point3d at, SnapInfo si)
             {
                 if (si == null || si.Data == null) return;
@@ -432,6 +445,14 @@ namespace OFluid
                         data = Fresh(other); data.Tag = s.AutoTag && other.Tag;
                         if (ev != VEvt.Both) otherLevel = si.Run;
                         Msg($"  -> continuing from riser ({(ev == VEvt.Up ? "upper" : ev == VEvt.Down ? "lower" : "same")} level), size {data.SizeKey}.");
+                        return;
+                    }
+                    // If this port sits on the body of a matching host run, keep the new branch separate so a 4-way Cross (or two wyes) forms.
+                    if (ev == VEvt.None && OnOtherRunBody(at, si.Run))
+                    {
+                        data.System = other.System;
+                        if (other.FamilyId != data.FamilyId) { data.FamilyId = other.FamilyId; data.SizeKey = other.SizeKey; }
+                        Msg("  -> new branch at existing junction.");
                         return;
                     }
                     bool sameFam = other.FamilyId == data.FamilyId;
@@ -476,8 +497,8 @@ namespace OFluid
                     ? new[] { "Size", "Justify", "Offset", "Elevation", "Rise", "Drop", "riserTee", "Cap" }
                     : new[] { "Size", "Justify", "Offset", "Elevation", "Rise", "Drop", "riserTee", "Cap", "Undo" };
                 string prText = pts.Count == 0
-                    ? $"\nStart point [{string.Join("/", kws)}]: "
-                    : $"\nNext point [{string.Join("/", kws)}] <finish>: ";
+                    ? "\nStart point: "
+                    : "\nNext point <finish>: ";
 
                 BuildSnapCache(runId, pts.Count == 0 ? ObjectId.Null : otherLevel, out double snapS, out var snapRuns);
                 var jig = new RunDrawJig(pts.Count > 0, pts.Count > 0 ? pts[pts.Count - 1] : Point3d.Origin,
@@ -622,7 +643,8 @@ namespace OFluid
 
                 if (si != null && si.Port >= 0 && si.Run != runId && si.Data != null
                     && (si.Port == 0 ? si.Data.StartEvt : si.Data.EndEvt) == VEvt.None
-                    && si.Data.FamilyId == data.FamilyId && si.Data.SizeKey == data.SizeKey && si.Data.System == data.System)
+                    && si.Data.FamilyId == data.FamilyId && si.Data.SizeKey == data.SizeKey && si.Data.System == data.System
+                    && !OnOtherRunBody(wcs, si.Run))
                 {
                     var me = runId; var other = si.Run; int oport = si.Port;
                     Commit(tr =>

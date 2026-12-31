@@ -238,18 +238,18 @@ namespace OFluid
             var p1i = new Point2d(-ce, s * hw);
             ents.Add(Poly(true, p1o, cornerOut, p2o, p2i, cornerIn, p1i));
 
-            // Curved turning vanes along the diagonal from inner corner to outer corner
+            // Curved turning vanes evenly spaced along the 45 deg diagonal from inner corner (-hw, s*hw) to outer corner (+hw, -s*hw)
             int vanes = Math.Max(3, Math.Min(7, (int)Math.Round(w / 140.0)));
+            double rv = Math.Min((w / (vanes + 1.0)) * 0.85, 110.0);
+            double bul = Math.Tan(Math.PI / 8) * s;
             for (int i = 1; i <= vanes; i++)
             {
                 double f = (double)i / (vanes + 1);
-                var vStart = new Point2d(-hw + w * f, -s * hw);
-                var vEnd = new Point2d(hw, -s * hw + s * w * f);
-                double chord = vStart.GetDistanceTo(vEnd);
-                // mild arc bulge curving inward
-                double bul = -0.28 * s;
+                double dx = -hw + w * f;
+                double dy = hw - w * f;
+                var vStart = new Point2d(dx - 0.70710678 * rv, s * (dy - 0.29289322 * rv));
+                var vEnd = new Point2d(dx + 0.29289322 * rv, s * (dy + 0.70710678 * rv));
                 ents.Add(Poly(false, (vStart, bul), (vEnd, 0)));
-                _ = chord;
             }
             FaceDetail(ents, d, O - d1 * ce, -d1);
             FaceDetail(ents, d, O + d2 * ce, d2);
@@ -639,7 +639,7 @@ namespace OFluid
         }
 
         public static string ElbowKind(double defl, bool mitered = false) =>
-            (mitered ? "EM" : defl >= 0 ? "EL" : "ER") + F(Math.Round(Math.Abs(defl), 1));
+            (mitered ? (defl >= 0 ? "EML" : "EMR") : defl >= 0 ? "EL" : "ER") + F(Math.Round(Math.Abs(defl), 1));
         public static string TeeKind(Dims br, double ang, bool flip = false) =>
             $"T{F(Math.Round(ang, 1))}_{(flip ? "F_" : "")}{br.Fam.Id}{br.Key}";
     }

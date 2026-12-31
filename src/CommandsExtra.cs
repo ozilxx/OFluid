@@ -496,9 +496,16 @@ namespace OFluid
                 if (DrawingConfig.TryRead(Doc.Database, tr, out string u, out double ps)) { curU = u; if (ps > 0) curPS = ps; }
                 tr.Commit();
             }
-            var uk = Ed.GetKeywords(new PromptKeywordOptions($"\nDrawing units [Auto/mm/cm/m] <{curU}>: ", "Auto mm cm m") { AllowNone = true });
+            var uOpts = new PromptKeywordOptions($"\nDrawing units <{curU}>: ") { AllowNone = true };
+            uOpts.Keywords.Add("Auto", "Auto", "Auto");
+            uOpts.Keywords.Add("MM", "MM", "MM");
+            uOpts.Keywords.Add("CM", "CM", "CM");
+            uOpts.Keywords.Add("M", "M", "M");
+            var uk = Ed.GetKeywords(uOpts);
             if (uk.Status == PromptStatus.Cancel) return;
-            string uMode = uk.Status == PromptStatus.OK ? uk.StringResult : curU;
+            string uMode = uk.Status == PromptStatus.OK
+                ? uk.StringResult switch { "MM" => "mm", "CM" => "cm", "M" => "m", _ => "Auto" }
+                : curU;
 
             var pr = Ed.GetDouble(new PromptDoubleOptions($"\nPlot scale denominator (e.g. 50, 100, 200) <{curPS:0}>: ") { DefaultValue = curPS, AllowNegative = false, AllowZero = false });
             if (pr.Status != PromptStatus.OK) return;
@@ -521,11 +528,12 @@ namespace OFluid
         public void Boq()
         {
             var report = new BoqReport();
-            double uScale = 1.0;
+            double uScale = 1.0, ps = 100.0;
             using (var tr = Doc.Database.TransactionManager.StartTransaction())
             {
                 var b = new Batch(Doc.Database, tr);
                 uScale = b.Scale;
+                ps = b.PlotScale > 0 ? b.PlotScale : 100.0;
                 foreach (var p in b.Paths)
                 {
                     if (p.D == null) continue;
@@ -603,13 +611,21 @@ namespace OFluid
                         Position = ptRes.Value.TransformBy(Ed.CurrentUserCoordinateSystem),
                     };
                     tbl.SetSize(items.Count + 2, 7);
-                    double rowH = 8.0 * 100.0 * uScale * (Settings.Current.PlotScale / 100.0);
-                    double txtH = 2.6 * 100.0 * uScale * (Settings.Current.PlotScale / 100.0);
+                    double mar = 1.0 * ps * uScale;
+                    #pragma warning disable CS0618
+                    for (int r = 0; r < items.Count + 2; r++)
+                        for (int c = 0; c < 7; c++)
+                            tbl.SetMargin(r, c, CellMargins.Top | CellMargins.Bottom | CellMargins.Left | CellMargins.Right, mar);
+                    #pragma warning restore CS0618
+                    double rowH = 8.0 * ps * uScale;
+                    double txtH = 2.6 * ps * uScale;
                     tbl.SetRowHeight(rowH * 1.2);
                     double[] widths = { 34, 18, 22, 56, 24, 16, 22 };
-                    for (int c = 0; c < widths.Length; c++) tbl.Columns[c].Width = widths[c] * 100.0 * uScale * (Settings.Current.PlotScale / 100.0) / 10.0;
+                    for (int c = 0; c < widths.Length; c++) tbl.Columns[c].Width = widths[c] * ps * uScale;
+                    tbl.MergeCells(CellRange.Create(tbl, 0, 0, 0, 6));
                     tbl.Cells[0, 0].TextString = "OFluid Bill of Quantities (Ozil)";
                     tbl.Cells[0, 0].TextHeight = txtH * 1.2;
+                    tbl.Cells[0, 0].Alignment = CellAlignment.MiddleCenter;
                     string[] hdr = { "Discipline", "System", "Category", "Description", "Size", "Unit", "Qty" };
                     for (int c = 0; c < hdr.Length; c++)
                     {
