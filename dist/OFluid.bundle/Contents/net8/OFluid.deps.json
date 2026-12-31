@@ -6,7 +6,7 @@
   "compilationOptions": {},
   "targets": {
     ".NETCoreApp,Version=v8.0": {
-      "OFluid/2.0.0": {
+      "OFluid/2.1.0": {
         "dependencies": {
           "AutoCAD.NET": "25.0.1"
         },
@@ -28,7 +28,7 @@
     }
   },
   "libraries": {
-    "OFluid/2.0.0": {
+    "OFluid/2.1.0": {
       "type": "project",
       "serviceable": false,
       "sha512": ""

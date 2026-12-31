@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.EditorInput;
 using Autodesk.AutoCAD.Geometry;
@@ -29,6 +30,7 @@ namespace OFluid
             using (var tr = Doc.Database.TransactionManager.StartTransaction())
             {
                 var db = Doc.Database;
+                DrawingConfig.EnsureSaved(db, tr);
                 var sys = Systems.Get(Settings.Current.System);
                 Generator.EnsureLayers(db, tr, sys);
                 RunData.EnsureApp(db, tr);
@@ -94,7 +96,7 @@ namespace OFluid
             s.FamilyId = d.FamilyId;
             s.SizeKey = d.SizeKey;
             s.ElevRef = string.IsNullOrEmpty(d.ElevRef) ? "BOD" : d.ElevRef;
-            s.Elevation = d.Elevation.HasValue ? d.Elevation.Value.ToString("+0.00;-0.00;0.00", CultureInfo.InvariantCulture) : "";
+            s.Elevation = d.Elevation.HasValue ? LevelModel.FormatElev(d.Elevation.Value, s.ElevRef) : "";
             s.Slope = d.Slope;
             s.InsulationMm = d.InsulationMm;
             s.DuctMitered = d.MiteredElbow;
@@ -118,8 +120,7 @@ namespace OFluid
                     if (d.Valves.Count == 0) { msg = "No valve on this run."; return; }
                     var v = d.Valves.OrderBy(x => Math.Abs(x.Dist - alongMm)).First();
                     char bit = mode == "ValveFlow" ? 'F' : 'M';
-                    string cur = v.Flags ?? "";
-                    v.Flags = cur.IndexOf(bit) >= 0 ? cur.Replace(bit.ToString(), "") : cur + bit;
+                    v.Flags = GeometryMath.ToggleFlag(v.Flags, bit);
                     msg = $"Valve {v.Type} flipped ({(string.IsNullOrEmpty(v.Flags) ? "default" : v.Flags)}).";
                 }
                 else if (mode == "Elbow")
@@ -134,8 +135,64 @@ namespace OFluid
                 }
                 else if (mode == "ReducerAlign")
                 {
-                    d.Align = d.Align == "C" ? "L" : d.Align == "L" ? "R" : "C";
-                    msg = $"Reducer alignment set to {(d.Align == "C" ? "Concentric" : d.Align == "L" ? "Flat-Left" : "Flat-Right")}.";
+                    string nextAlign = d.Align == "C" ? "L" : d.Align == "L" ? "R" : "C";
+                    bool applied = true;
+                    if (pl != null)
+                    {
+                        var tr = pl.Database.TransactionManager.TopTransaction;
+                        var b = new Batch(pl.Database, tr);
+                        var pInfo = b.Find(pl.ObjectId);
+                        if (pInfo?.D != null && pInfo.D.Fam.IsDuct && b.Graph != null)
+                        {
+                            for (int port = 0; port < 2; port++)
+                            {
+                                var gc = b.Graph.GetConn(pInfo.H.ToString(), port);
+                                if (gc == null || (gc.Kind != ConnKind.Inline && gc.Kind != ConnKind.FlushInline)) continue;
+                                var qInfo = b.FindByHandle(gc.Other.Id);
+                                if (qInfo?.D == null || !qInfo.D.Fam.IsDuct || qInfo.Size <= pInfo.Size) continue;
+
+                                string ph = pInfo.H.ToString();
+                                bool hasHosted = b.Paths.Any(r => r != pInfo && (
+                                    (b.Graph.GetConn(r.H.ToString(), 0)?.Kind == ConnKind.BodyBranch && string.Equals(b.Graph.GetConn(r.H.ToString(), 0)?.Other?.Id, ph, StringComparison.OrdinalIgnoreCase)) ||
+                                    (b.Graph.GetConn(r.H.ToString(), 1)?.Kind == ConnKind.BodyBranch && string.Equals(b.Graph.GetConn(r.H.ToString(), 1)?.Other?.Id, ph, StringComparison.OrdinalIgnoreCase))));
+                                bool farConnSingleSeg = pl.NumberOfVertices == 2 && b.Graph.GetConn(ph, 1 - port) != null;
+                                if (hasHosted || farConnSingleSeg)
+                                {
+                                    msg = hasHosted
+                                        ? "ReducerAlign refused: small run hosts branch take-offs that would disconnect."
+                                        : "ReducerAlign refused: single-segment run has its far end connected.";
+                                    applied = false;
+                                    break;
+                                }
+
+                                var outDir = pInfo.PortOut(port);
+                                var latPerp = outDir.GetPerpendicularVector();
+                                double curLat = (pInfo.PortPt(port) - qInfo.PortPt(gc.OtherPort)).DotProduct(latPerp);
+                                double halfDiff = Math.Abs(qInfo.D.W - pInfo.D.W) * 0.5 * b.Scale;
+                                bool bigWider = qInfo.D.W >= pInfo.D.W;
+                                double targetLat = nextAlign == "L" ? (bigWider ? halfDiff : -halfDiff) : nextAlign == "R" ? (bigWider ? -halfDiff : halfDiff) : 0.0;
+                                double delta = targetLat - curLat;
+                                if (Math.Abs(delta) > 1e-4 * b.Scale)
+                                {
+                                    var pts2d = new List<Pt2>(pl.NumberOfVertices);
+                                    for (int i = 0; i < pl.NumberOfVertices; i++)
+                                    {
+                                        var vp = pl.GetPoint2dAt(i);
+                                        pts2d.Add(new Pt2(vp.X, vp.Y));
+                                    }
+                                    var shifted = GeometryMath.ShiftEndSegment(pts2d, port, new Pt2(latPerp.X, latPerp.Y), delta);
+                                    SetPts(pl, shifted.Select(sp => new Point2d(sp.X, sp.Y)).ToList());
+                                    Engine.Enqueue(qInfo.Id);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if (applied)
+                    {
+                        d.Align = nextAlign;
+                        msg = $"Reducer alignment set to {(d.Align == "C" ? "Concentric" : d.Align == "L" ? "Flat-Left" : "Flat-Right")}.";
+                    }
                 }
             });
             if (msg != "") Msg(msg);
@@ -169,7 +226,9 @@ namespace OFluid
 
             if (mode is "JumpUp" or "JumpDown")
             {
-                // Split out the middle section into a separate jumped run with paired risers
+                var hRes = Ed.GetDouble(new PromptDoubleOptions("\nJump height in m <0.45>: ") { DefaultValue = 0.45, AllowNegative = false, AllowZero = false });
+                if (hRes.Status != PromptStatus.OK) return;
+                double jumpM = hRes.Value;
                 var ev = mode == "JumpUp" ? VEvt.Up : VEvt.Down;
                 using (Doc.LockDocument())
                 using (var tr = Doc.Database.TransactionManager.StartTransaction())
@@ -180,22 +239,39 @@ namespace OFluid
                     double S = 1.0 / mmPerUnit;
                     var pts = new List<Pt2>();
                     for (int i = 0; i < pl.NumberOfVertices; i++) pts.Add(new Pt2(pl.GetPoint2dAt(i).X * mmPerUnit, pl.GetPoint2dAt(i).Y * mmPerUnit));
-                    GeometryMath.Locate(pts, lo, out var pLo);
-                    GeometryMath.Locate(pts, hi, out var pHi);
 
-                    var aPts = new List<Point2d> { pl.GetPoint2dAt(0), new(pLo.X * S, pLo.Y * S) };
-                    var mPts = new List<Point2d> { new(pLo.X * S, pLo.Y * S), new(pHi.X * S, pHi.Y * S) };
-                    var bPts = new List<Point2d> { new(pHi.X * S, pHi.Y * S), pl.GetPoint2dAt(pl.NumberOfVertices - 1) };
+                    var (aMm, restMm) = GeometryMath.SplitPolylineAt(pts, lo);
+                    var (mMm, bMm) = GeometryMath.SplitPolylineAt(restMm, hi - lo);
+                    if (aMm.Count < 2 || mMm.Count < 2 || bMm.Count < 2)
+                    {
+                        Msg("Pick jump points strictly inside the run.");
+                        return;
+                    }
+
+                    var allTees = d.Tees.ToList();
+                    var allValves = d.Valves.ToList();
+                    var origEndEvt = d.EndEvt;
+                    double origEndRise = d.EndRiseM;
 
                     var dm = d.Clone(); var db2 = d.Clone();
-                    d.EndEvt = ev; d.Tees.Clear(); d.Valves.Clear();
-                    dm.StartEvt = VEvt.None; dm.EndEvt = VEvt.None; dm.Tees.Clear(); dm.Valves.Clear();
-                    if (dm.Elevation.HasValue) dm.Elevation += mode == "JumpUp" ? 0.45 : -0.45;
-                    db2.StartEvt = ev; db2.Tees.Clear(); db2.Valves.Clear();
+                    d.EndEvt = ev; d.EndRiseM = jumpM; d.Breaks.Clear();
+                    d.Tees = allTees.Where(t => t.Dist < lo).Select(t => new TeeEvt { Dist = t.Dist, Kind = t.Kind }).ToList();
+                    d.Valves = allValves.Where(v => v.Dist < lo).Select(v => new ValveEvt { Dist = v.Dist, Type = v.Type, Flags = v.Flags }).ToList();
+
+                    dm.StartEvt = VEvt.None; dm.EndEvt = VEvt.None; dm.StartRiseM = 0; dm.EndRiseM = 0; dm.Breaks.Clear();
+                    dm.Tees = allTees.Where(t => t.Dist >= lo && t.Dist < hi).Select(t => new TeeEvt { Dist = Math.Round(t.Dist - lo, 1), Kind = t.Kind }).ToList();
+                    dm.Valves = allValves.Where(v => v.Dist >= lo && v.Dist < hi).Select(v => new ValveEvt { Dist = Math.Round(v.Dist - lo, 1), Type = v.Type, Flags = v.Flags }).ToList();
+                    if (dm.Elevation.HasValue) dm.Elevation += mode == "JumpUp" ? jumpM : -jumpM;
+
+                    db2.StartEvt = ev; db2.StartRiseM = jumpM; db2.EndEvt = origEndEvt; db2.EndRiseM = origEndRise; db2.Breaks.Clear();
+                    db2.Tees = allTees.Where(t => t.Dist >= hi).Select(t => new TeeEvt { Dist = Math.Round(t.Dist - hi, 1), Kind = t.Kind }).ToList();
+                    db2.Valves = allValves.Where(v => v.Dist >= hi).Select(v => new ValveEvt { Dist = Math.Round(v.Dist - hi, 1), Type = v.Type, Flags = v.Flags }).ToList();
 
                     var space = (BlockTableRecord)tr.GetObject(pl.OwnerId, OpenMode.ForWrite);
                     var pm = (Polyline)pl.Clone(); var pb = (Polyline)pl.Clone();
-                    SetPts(pl, aPts); SetPts(pm, mPts); SetPts(pb, bPts);
+                    SetPts(pl, aMm.Select(q => new Point2d(q.X * S, q.Y * S)).ToList());
+                    SetPts(pm, mMm.Select(q => new Point2d(q.X * S, q.Y * S)).ToList());
+                    SetPts(pb, bMm.Select(q => new Point2d(q.X * S, q.Y * S)).ToList());
                     space.AppendEntity(pm); tr.AddNewlyCreatedDBObject(pm, true);
                     space.AppendEntity(pb); tr.AddNewlyCreatedDBObject(pb, true);
                     d.Write(pl); dm.Write(pm); db2.Write(pb);
@@ -203,7 +279,7 @@ namespace OFluid
                     Engine.Enqueue(run); Engine.Enqueue(pm.ObjectId); Engine.Enqueue(pb.ObjectId);
                 }
                 Engine.Process(Doc);
-                Msg($"Created {mode} vertical jump.");
+                Msg($"Created {mode} vertical jump ({jumpM:0.##} m).");
                 return;
             }
 
@@ -261,7 +337,7 @@ namespace OFluid
                 return;
             }
 
-            // Auto: inspect all runs with Elevation set
+            // Auto: inspect all runs with Elevation set (using normalized centerline elevation)
             int total = 0;
             using (Doc.LockDocument())
             using (var tr = Doc.Database.TransactionManager.StartTransaction())
@@ -269,6 +345,8 @@ namespace OFluid
                 var b = new Batch(Doc.Database, tr);
                 foreach (var p in b.Paths)
                 {
+                    // Preserve manual breaks on runs without elevations
+                    if (!p.Data.Elevation.HasValue || p.IsLocked) continue;
                     if (p.Data.Breaks.Count > 0)
                     {
                         var ent = (Entity)tr.GetObject(p.Id, OpenMode.ForWrite);
@@ -276,22 +354,28 @@ namespace OFluid
                         p.Data.Write(ent);
                     }
                 }
+                double? CenterMm(PathInfo p) =>
+                    p.Data.Elevation.HasValue && p.D != null
+                        ? LevelModel.ToCenterMm(p.Data.Elevation.Value, LevelModel.NormalizeRef(p.Data.ElevRef, p.D.Fam.IsDuct), p.D.H, p.D.WallMm)
+                        : null;
                 for (int i = 0; i < b.Paths.Count; i++)
                 {
+                    var ca = CenterMm(b.Paths[i]);
+                    if (!ca.HasValue) continue;
                     for (int j = i + 1; j < b.Paths.Count; j++)
                     {
-                        var a = b.Paths[i]; var c = b.Paths[j];
-                        if (!a.Data.Elevation.HasValue || !c.Data.Elevation.HasValue) continue;
-                        if (Math.Abs(a.Data.Elevation.Value - c.Data.Elevation.Value) < 0.01) continue;
-                        var upper = a.Data.Elevation.Value > c.Data.Elevation.Value ? a : c;
-                        var lower = upper == a ? c : a;
+                        var cc = CenterMm(b.Paths[j]);
+                        if (!cc.HasValue) continue;
+                        if (Math.Abs(ca.Value - cc.Value) < 10.0) continue;
+                        var upper = ca.Value > cc.Value ? b.Paths[i] : b.Paths[j];
+                        var lower = upper == b.Paths[i] ? b.Paths[j] : b.Paths[i];
                         total += ApplyBreakPair(tr, b, upper, lower);
                     }
                 }
                 tr.Commit();
             }
             Engine.Process(Doc);
-            Msg($"Auto-break applied {total} crossing(s) based on run elevations.");
+            Msg($"Auto-break applied {total} crossing(s) based on normalized centerline elevations.");
         }
 
         static int ApplyBreakPair(Transaction tr, Batch b, PathInfo upper, PathInfo lower)
@@ -303,16 +387,18 @@ namespace OFluid
             {
                 var u0 = upper.Pts[su]; var u1 = upper.Pts[su + 1];
                 var ud = u1 - u0;
+                double mU = Math.Min(0.05, (5.0 * b.Scale) / Math.Max(ud.Length, 1e-6));
                 for (int sl = 0; sl < lower.N - 1; sl++)
                 {
                     var l0 = lower.Pts[sl]; var l1 = lower.Pts[sl + 1];
                     var ld = l1 - l0;
+                    double mL = Math.Min(0.05, (5.0 * b.Scale) / Math.Max(ld.Length, 1e-6));
                     double den = ud.X * ld.Y - ud.Y * ld.X;
                     if (Math.Abs(den) < 1e-8) continue;
                     var w = l0 - u0;
                     double tu = (w.X * ld.Y - w.Y * ld.X) / den;
                     double tl = (w.X * ud.Y - w.Y * ud.X) / den;
-                    if (tu <= 0.01 || tu >= 0.99 || tl <= 0.01 || tl >= 0.99) continue;
+                    if (tu <= mU || tu >= 1.0 - mU || tl <= mL || tl >= 1.0 - mL) continue;
                     double sinAng = Math.Abs(den) / (ud.Length * ld.Length);
                     double halfMm = pad / Math.Max(0.25, sinAng);
                     double midMm = tl * ld.Length * b.MmPerUnit;
@@ -347,6 +433,7 @@ namespace OFluid
             if (k == null) return;
 
             var pts = new List<Point3d>();
+            string hostSys = null;
             while (true)
             {
                 var po = pts.Count == 0
@@ -354,16 +441,37 @@ namespace OFluid
                     : new PromptPointOptions("\nNext point <finish>: ") { UseBasePoint = true, BasePoint = pts[pts.Count - 1].TransformBy(Ed.CurrentUserCoordinateSystem.Inverse()), AllowNone = true };
                 var pr = Ed.GetPoint(po);
                 if (pr.Status != PromptStatus.OK) break;
-                pts.Add(pr.Value.TransformBy(Ed.CurrentUserCoordinateSystem));
+                var rawWcs = pr.Value.TransformBy(Ed.CurrentUserCoordinateSystem);
+                if (pts.Count == 0)
+                {
+                    rawWcs = Snap(rawWcs, ObjectId.Null, ObjectId.Null, out var si);
+                    if (si != null)
+                    {
+                        Msg($"  -> snapped to {si.What}.");
+                        if (si.Data != null && Systems.Get(si.Data.System).Discipline == "HVAC") hostSys = si.Data.System;
+                    }
+                }
+                pts.Add(rawWcs);
             }
             if (pts.Count < 2) return;
+            // Snap only the end point after finishing intermediate vertices
+            var endSnap = Snap(pts[pts.Count - 1], ObjectId.Null, ObjectId.Null, out var endSi);
+            if (endSi != null)
+            {
+                pts[pts.Count - 1] = endSnap;
+                Msg($"  -> snapped end to {endSi.What}.");
+                if (hostSys == null && endSi.Data != null && Systems.Get(endSi.Data.System).Discipline == "HVAC")
+                    hostSys = endSi.Data.System;
+            }
 
             ObjectId id;
             using (Doc.LockDocument())
             using (var tr = Doc.Database.TransactionManager.StartTransaction())
             {
                 var db = Doc.Database;
-                var sys = Systems.Get(Systems.Get(Settings.Current.System).Discipline == "HVAC" ? Settings.Current.System : "SA");
+                DrawingConfig.EnsureSaved(db, tr);
+                string sysCode = hostSys ?? (Systems.Get(Settings.Current.System).Discipline == "HVAC" ? Settings.Current.System : "SA");
+                var sys = Systems.Get(sysCode);
                 Generator.EnsureLayers(db, tr, sys);
                 RunData.EnsureApp(db, tr);
                 var pl = new Polyline { Elevation = pts[0].Z, Layer = Systems.PathLayer(sys), ColorIndex = 256 };
@@ -422,6 +530,7 @@ namespace OFluid
             using (var tr = Doc.Database.TransactionManager.StartTransaction())
             {
                 var db = Doc.Database;
+                DrawingConfig.EnsureSaved(db, tr);
                 double uScale = UnitScale.ScaleFromMm(DrawingConfig.GetUnit(db, tr));
                 var sys = Systems.Get(Settings.Current.System);
                 Generator.EnsureLayers(db, tr, sys);
@@ -446,51 +555,54 @@ namespace OFluid
             Msg($"Created {ci.Value} parallel {Settings.Current.System} runs spaced at {sd.Value:0} mm.");
         }
 
-        /// <summary>Sets Elevation (BOD/BOP/COP/IL), Slope (%), and Insulation (mm) on selected runs.</summary>
+        /// <summary>Sets Elevation (BOD/COD/TOD/BOP/COP/TOP/IL), Slope (%), and Insulation (mm) non-destructively (Enter=keep).</summary>
         [CommandMethod("OFELEV", CommandFlags.Modal | CommandFlags.UsePickSet)]
         public void SetElevation()
         {
             var runs = SelectRuns("Select pipes/ducts to set elevation/slope/insulation: ");
             if (runs.Count == 0) return;
 
-            var rk = Ed.GetKeywords(new PromptKeywordOptions($"\nReference [BOD/BOP/COP/IL] <{Settings.Current.ElevRef}>: ", "BOD BOP COP IL") { AllowNone = true });
+            var rk = Ed.GetKeywords(new PromptKeywordOptions("\nReference [BOD/COD/TOD/BOP/COP/TOP/IL/Keep] <Keep>: ", "BOD COD TOD BOP COP TOP IL Keep") { AllowNone = true });
             if (rk.Status == PromptStatus.Cancel) return;
-            string eRef = rk.Status == PromptStatus.OK ? rk.StringResult : Settings.Current.ElevRef;
+            string eRef = rk.Status == PromptStatus.OK && rk.StringResult != "Keep" ? rk.StringResult : null;
 
-            var es = Ed.GetString(new PromptStringOptions($"\nElevation in m ('.' to clear) <{Settings.Current.Elevation}>: "));
-            if (es.Status != PromptStatus.OK) return;
-            double? el = null;
-            string elRaw = string.IsNullOrWhiteSpace(es.StringResult) ? Settings.Current.Elevation : es.StringResult.Trim();
-            if (elRaw != "." && double.TryParse(elRaw.TrimStart('+'), NumberStyles.Float, CultureInfo.InvariantCulture, out double ev)) el = ev;
+            var es = Ed.GetString(new PromptStringOptions("\nElevation in m (Enter=keep, '.'=clear): ") { AllowSpaces = false });
+            if (es.Status == PromptStatus.Cancel) return;
+            bool setEl = false; double? el = null;
+            string elRaw = (es.StringResult ?? "").Trim();
+            if (elRaw == ".") { setEl = true; el = null; }
+            else if (elRaw.Length > 0 && double.TryParse(elRaw.TrimStart('+'), NumberStyles.Float, CultureInfo.InvariantCulture, out double ev)) { setEl = true; el = ev; }
 
-            var sl = Ed.GetDouble(new PromptDoubleOptions($"\nSlope % <{Settings.Current.Slope:0.##}>: ") { DefaultValue = Settings.Current.Slope, AllowNegative = false });
-            if (sl.Status != PromptStatus.OK) return;
+            var ss = Ed.GetString(new PromptStringOptions("\nSlope % (Enter=keep): ") { AllowSpaces = false });
+            if (ss.Status == PromptStatus.Cancel) return;
+            bool setSlope = false; double slopeVal = 0;
+            string slRaw = (ss.StringResult ?? "").Trim();
+            if (slRaw.Length > 0 && double.TryParse(slRaw, NumberStyles.Float, CultureInfo.InvariantCulture, out double sv) && sv >= 0) { setSlope = true; slopeVal = sv; }
 
-            var ins = Ed.GetDouble(new PromptDoubleOptions($"\nInsulation thickness per side (mm) <{Settings.Current.InsulationMm:0}>: ") { DefaultValue = Settings.Current.InsulationMm, AllowNegative = false });
-            if (ins.Status != PromptStatus.OK) return;
+            var isRes = Ed.GetString(new PromptStringOptions("\nInsulation thickness per side in mm (Enter=keep, 0=none): ") { AllowSpaces = false });
+            if (isRes.Status == PromptStatus.Cancel) return;
+            bool setIns = false; double insVal = 0;
+            string insRaw = (isRes.StringResult ?? "").Trim();
+            if (insRaw.Length > 0 && double.TryParse(insRaw, NumberStyles.Float, CultureInfo.InvariantCulture, out double iv) && iv >= 0) { setIns = true; insVal = iv; }
 
-            Settings.Current.ElevRef = eRef;
-            Settings.Current.Elevation = el.HasValue ? el.Value.ToString("+0.00;-0.00;0.00", CultureInfo.InvariantCulture) : "";
-            Settings.Current.Slope = sl.Value;
-            Settings.Current.InsulationMm = ins.Value;
-            Settings.Save();
+            if (eRef == null && !setEl && !setSlope && !setIns) { Msg("No changes specified."); return; }
 
             Edit(runs, (pl, d) =>
             {
-                d.ElevRef = eRef;
-                d.Elevation = el;
-                d.Slope = sl.Value;
-                d.InsulationMm = ins.Value;
+                if (eRef != null) d.ElevRef = eRef;
+                if (setEl) d.Elevation = el;
+                if (setSlope) d.Slope = slopeVal;
+                if (setIns) d.InsulationMm = insVal;
             });
-            Msg($"Updated {runs.Count} run(s): {eRef} {(el.HasValue ? el.Value.ToString("+0.00;-0.00;0.00", CultureInfo.InvariantCulture) + " m" : "unset")} | S={sl.Value:0.##}% | INS={ins.Value:0} mm.");
+            Msg($"Updated {runs.Count} run(s){(eRef != null ? $" | Ref={eRef}" : "")}{(setEl ? $" | El={(el.HasValue ? LevelModel.FormatElev(el.Value, eRef ?? Settings.Current.ElevRef) + " m" : "cleared")}" : "")}{(setSlope ? $" | S={slopeVal:0.##}%" : "")}{(setIns ? $" | INS={insVal:0} mm" : "")}.");
         }
 
         /// <summary>Configures per-drawing units (Auto/mm/cm/m) and plot scale without modifying INSUNITS.</summary>
         [CommandMethod("OFUNITS", CommandFlags.Modal)]
         public void SetUnits()
         {
-            string curU = Settings.Current.UnitMode;
-            double curPS = Settings.Current.PlotScale;
+            string curU = "Auto";
+            double curPS = Settings.Current.PlotScale > 0 ? Settings.Current.PlotScale : 100;
             using (var tr = Doc.Database.TransactionManager.StartTransaction())
             {
                 if (DrawingConfig.TryRead(Doc.Database, tr, out string u, out double ps)) { curU = u; if (ps > 0) curPS = ps; }
@@ -516,14 +628,330 @@ namespace OFluid
                 DrawingConfig.Save(Doc.Database, tr, uMode, pr.Value);
                 tr.Commit();
             }
-            Settings.Current.UnitMode = uMode;
             Settings.Current.PlotScale = pr.Value;
             Settings.Save();
             Engine.RegenAll(Doc);
             Msg($"Drawing config saved: Units={uMode} | Scale 1:{pr.Value:0} (INSUNITS untouched).");
         }
 
-        /// <summary>Bill of Quantities: lengths (m), duct area (m2), fittings, and valves to AutoCAD Table and/or CSV.</summary>
+        /// <summary>Joins two open run ends by moving only their endpoint vertices (elbow or bridge; never merges metadata).</summary>
+        [CommandMethod("OFJOIN", CommandFlags.Modal)]
+        public void JoinRuns()
+        {
+            if (!PickRun("Pick first pipe/duct near the open end to join: ", out var r1, out _, out double along1, out _, out _, out _)) return;
+            if (!PickRun("Pick second pipe/duct near the open end to join: ", out var r2, out _, out double along2, out _, out _, out _)) return;
+            if (r1 == r2) { Msg("Select two different runs."); return; }
+
+            string mode = "";
+            string err = null;
+            using (Doc.LockDocument())
+            using (var tr = Doc.Database.TransactionManager.StartTransaction())
+            {
+                var b = new Batch(Doc.Database, tr);
+                var p1 = b.Find(r1);
+                var p2 = b.Find(r2);
+                if (p1 == null || p2 == null || p1.D == null || p2.D == null) { err = "Invalid run selection."; }
+                else if (p1.IsLocked || p2.IsLocked) { err = "Cannot join runs on a locked layer."; }
+                else if (!string.Equals(p1.Data.FamilyId, p2.Data.FamilyId, StringComparison.OrdinalIgnoreCase)) { err = $"Cannot join different families ({p1.Data.FamilyId} vs {p2.Data.FamilyId})."; }
+                else if (!string.Equals(p1.Data.System, p2.Data.System, StringComparison.OrdinalIgnoreCase)) { err = $"Cannot join different systems ({p1.Data.System} vs {p2.Data.System})."; }
+                else
+                {
+                    int port1 = along1 <= p1.Length * b.MmPerUnit * 0.5 ? 0 : 1;
+                    int port2 = along2 <= p2.Length * b.MmPerUnit * 0.5 ? 0 : 1;
+                    if (p1.PortEvt(port1) != VEvt.None || p2.PortEvt(port2) != VEvt.None)
+                        err = "Picked ends must not already have a riser or cap.";
+                    else if (b.Graph != null && (b.Graph.GetConn(p1.H.ToString(), port1) != null || b.Graph.GetConn(p2.H.ToString(), port2) != null))
+                        err = "Picked end is already connected.";
+                    else
+                    {
+                        double? c1 = p1.Data.Elevation.HasValue ? LevelModel.ToCenterMm(p1.Data.Elevation.Value, LevelModel.NormalizeRef(p1.Data.ElevRef, p1.D.Fam.IsDuct), p1.D.H, p1.D.WallMm) : null;
+                        double? c2 = p2.Data.Elevation.HasValue ? LevelModel.ToCenterMm(p2.Data.Elevation.Value, LevelModel.NormalizeRef(p2.Data.ElevRef, p2.D.Fam.IsDuct), p2.D.H, p2.D.WallMm) : null;
+                        double elevTol = Math.Abs(p1.D.H - p2.D.H) * 0.5 + 50.0;
+                        if (c1.HasValue && c2.HasValue && Math.Abs(c1.Value - c2.Value) > elevTol)
+                            err = $"Elevation mismatch ({c1.Value:0} vs {c2.Value:0} mm centerline).";
+                        else
+                        {
+                            var pts1 = p1.Pts.Select(pt => new Pt2(pt.X * b.MmPerUnit, pt.Y * b.MmPerUnit)).ToList();
+                            var pts2 = p2.Pts.Select(pt => new Pt2(pt.X * b.MmPerUnit, pt.Y * b.MmPerUnit)).ToList();
+                            double flushLat = p1.D.Fam.IsDuct ? Math.Abs(p1.D.W - p2.D.W) * 0.5 : 0;
+                            var jr = GeometryMath.ComputeJoinTarget(pts1, port1, pts2, port2, Generator.TolMm, flushLat);
+                            if (!jr.Ok) err = jr.Error;
+                            else
+                            {
+                                mode = jr.Mode;
+                                var pl1 = (Polyline)tr.GetObject(r1, OpenMode.ForWrite);
+                                var pl2 = (Polyline)tr.GetObject(r2, OpenMode.ForWrite);
+                                int v1 = port1 == 0 ? 0 : pl1.NumberOfVertices - 1;
+                                int v2 = port2 == 0 ? 0 : pl2.NumberOfVertices - 1;
+                                pl1.SetPointAt(v1, new Point2d(jr.TargetA.X * b.Scale, jr.TargetA.Y * b.Scale));
+                                pl2.SetPointAt(v2, new Point2d(jr.TargetB.X * b.Scale, jr.TargetB.Y * b.Scale));
+                                Engine.Enqueue(r1);
+                                Engine.Enqueue(r2);
+                            }
+                        }
+                    }
+                }
+                if (err == null) tr.Commit();
+            }
+            if (err != null) { Msg("OFJOIN: " + err); return; }
+            Engine.Process(Doc);
+            Msg($"OFJOIN: joined runs ({mode}).");
+        }
+
+        /// <summary>Read-only QA checker over the connection graph with interactive zoom-to-issue.</summary>
+        [CommandMethod("OFCHECK", CommandFlags.Modal)]
+        public void CheckDrawing()
+        {
+            var problems = new List<(CheckIssue issue, double runW)>();
+            var opens = new List<(CheckIssue issue, double runW)>();
+            var notes = new List<string>();
+            double uScale = 1.0;
+            using (var tr = Doc.Database.TransactionManager.StartTransaction())
+            {
+                var b = new Batch(Doc.Database, tr);
+                uScale = b.Scale;
+                if (b.Paths.Count == 0) { tr.Commit(); Msg("OFCHECK: no OFluid runs found."); return; }
+                foreach (var p in b.Paths)
+                {
+                    if (p.D == null)
+                        problems.Add((new CheckIssue { Code = "GEOM", Severity = CheckSeverity.Error, RunId = p.H.ToString(), PointMm = new Pt2(p.Pts[0].X * b.MmPerUnit, p.Pts[0].Y * b.MmPerUnit), Message = $"Unknown family/size '{p.Data.FamilyId} {p.Data.SizeKey}' on run {p.H}." }, 300));
+                    if (p.IsLocked)
+                        notes.Add($"Run {p.H} is on a locked layer.");
+                }
+                if (b.Graph != null)
+                {
+                    foreach (var iss in b.Graph.FindIssues(nearMissMaxMm: 50.0))
+                    {
+                        double w = b.FindByHandle(iss.RunId)?.D?.W ?? 300;
+                        if (iss.Code == "OPEN") opens.Add((iss, w));
+                        else problems.Add((iss, w));
+                    }
+                }
+                tr.Commit();
+            }
+
+            Msg($"OFCHECK: {problems.Count} issue(s) found | {opens.Count} open end(s) (listed separately).");
+            for (int i = 0; i < problems.Count; i++)
+            {
+                var it = problems[i].issue;
+                Msg($"  [{i + 1}] {it.Code} ({it.Severity}): {it.Message}");
+            }
+            if (opens.Count > 0)
+                Msg($"  Open ends ({opens.Count}): " + string.Join(", ", opens.Take(12).Select(o => o.issue.RunId)) + (opens.Count > 12 ? ", ..." : ""));
+            foreach (var n in notes) Msg("  Note: " + n);
+
+            if (problems.Count == 0 && opens.Count == 0) return;
+
+            int nextIdx = 0;
+            while (true)
+            {
+                var kr = Ed.GetKeywords(new PromptKeywordOptions("\nZoom to [Next/Number/Open/Exit] <Exit>: ", "Next Number Open Exit") { AllowNone = true });
+                if (kr.Status != PromptStatus.OK || kr.StringResult == "Exit") break;
+                if (kr.StringResult == "Next" && problems.Count > 0)
+                {
+                    var target = problems[nextIdx % problems.Count];
+                    ZoomToMm(target.issue.PointMm, Math.Max(2000, target.runW * 6), uScale);
+                    Msg($"Zoomed to issue [{(nextIdx % problems.Count) + 1}]: {target.issue.Message}");
+                    nextIdx++;
+                }
+                else if (kr.StringResult == "Number" && problems.Count > 0)
+                {
+                    var ni = Ed.GetInteger(new PromptIntegerOptions($"\nIssue number (1..{problems.Count}): ") { LowerLimit = 1, UpperLimit = problems.Count });
+                    if (ni.Status == PromptStatus.OK)
+                    {
+                        var target = problems[ni.Value - 1];
+                        ZoomToMm(target.issue.PointMm, Math.Max(2000, target.runW * 6), uScale);
+                        Msg($"Zoomed to issue [{ni.Value}]: {target.issue.Message}");
+                    }
+                }
+                else if (kr.StringResult == "Open" && opens.Count > 0)
+                {
+                    var target = opens[nextIdx % opens.Count];
+                    ZoomToMm(target.issue.PointMm, Math.Max(2000, target.runW * 6), uScale);
+                    Msg($"Zoomed to open end [{(nextIdx % opens.Count) + 1}/{opens.Count}]: {target.issue.Message}");
+                    nextIdx++;
+                }
+            }
+        }
+
+        static void ZoomToMm(Pt2 centerMm, double boxMm, double uScale)
+        {
+            try
+            {
+                var v = Ed.GetCurrentView();
+                v.CenterPoint = new Point2d(centerMm.X * uScale, centerMm.Y * uScale);
+                double sz = boxMm * uScale;
+                v.Height = sz;
+                v.Width = sz * 1.4;
+                Ed.SetCurrentView(v);
+            }
+            catch { }
+        }
+
+        /// <summary>Layer-based grey architecture background prep (supports xrefs via VISRETAIN=1 and save/reopen restore).</summary>
+        [CommandMethod("OFGREY", CommandFlags.Modal)]
+        public void GreyArchitecture()
+        {
+            const string BackupKey = "OFLUID_GREY_BACKUP";
+            var kr = Ed.GetKeywords(new PromptKeywordOptions("\nGrey architecture [Apply/Restore/Status] <Apply>: ", "Apply Restore Status") { AllowNone = true });
+            if (kr.Status == PromptStatus.Cancel) return;
+            string mode = kr.Status == PromptStatus.OK ? kr.StringResult : "Apply";
+
+            if (mode == "Status")
+            {
+                using var tr = Doc.Database.TransactionManager.StartTransaction();
+                var nod = (DBDictionary)tr.GetObject(Doc.Database.NamedObjectsDictionaryId, OpenMode.ForRead);
+                if (!nod.Contains(BackupKey)) Msg("OFGREY: not currently applied.");
+                else
+                {
+                    var xr = (Xrecord)tr.GetObject(nod.GetAt(BackupKey), OpenMode.ForRead);
+                    int cnt = xr.Data?.AsArray().Length ?? 0;
+                    Msg($"OFGREY: active ({cnt} backed-up layer(s)).");
+                }
+                tr.Commit();
+                return;
+            }
+
+            if (mode == "Restore")
+            {
+                int restored = 0;
+                using (Doc.LockDocument())
+                using (var tr = Doc.Database.TransactionManager.StartTransaction())
+                {
+                    var nod = (DBDictionary)tr.GetObject(Doc.Database.NamedObjectsDictionaryId, OpenMode.ForRead);
+                    if (!nod.Contains(BackupKey)) { Msg("OFGREY: no backup found to restore."); tr.Commit(); return; }
+                    var xr = (Xrecord)tr.GetObject(nod.GetAt(BackupKey), OpenMode.ForRead);
+                    var lt = (LayerTable)tr.GetObject(Doc.Database.LayerTableId, OpenMode.ForRead);
+                    var remainingValues = new List<TypedValue>();
+                    using (var rb = xr.Data)
+                    {
+                        if (rb != null)
+                        {
+                            foreach (var tv in rb.AsArray())
+                            {
+                                if (tv.Value is not string row) continue;
+                                int bar = row.LastIndexOf('|');
+                                if (bar <= 0) continue;
+                                string layerName = row.Substring(0, bar);
+                                string spec = row.Substring(bar + 1);
+                                if (!lt.Has(layerName)) { remainingValues.Add(tv); continue; }
+                                var lr = (LayerTableRecord)tr.GetObject(lt[layerName], OpenMode.ForRead);
+                                if (spec.StartsWith("RGB:", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    var rgb = spec.Substring(4).Split(',');
+                                    if (rgb.Length == 3 && byte.TryParse(rgb[0], out byte r) && byte.TryParse(rgb[1], out byte g) && byte.TryParse(rgb[2], out byte bl))
+                                    { lr.UpgradeOpen(); lr.Color = Autodesk.AutoCAD.Colors.Color.FromRgb(r, g, bl); restored++; }
+                                    else remainingValues.Add(tv);
+                                }
+                                else if (spec.StartsWith("ACI:", StringComparison.OrdinalIgnoreCase) && short.TryParse(spec.Substring(4), out short aci))
+                                { lr.UpgradeOpen(); lr.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(Autodesk.AutoCAD.Colors.ColorMethod.ByAci, aci); restored++; }
+                                else remainingValues.Add(tv);
+                            }
+                        }
+                    }
+                    if (remainingValues.Count > 0)
+                    {
+                        var xrW = (Xrecord)tr.GetObject(nod.GetAt(BackupKey), OpenMode.ForWrite);
+                        xrW.Data = new ResultBuffer(remainingValues.ToArray());
+                    }
+                    else
+                    {
+                        nod.UpgradeOpen();
+                        var xrW = tr.GetObject(nod.GetAt(BackupKey), OpenMode.ForWrite);
+                        nod.Remove(BackupKey);
+                        xrW.Erase();
+                    }
+                    tr.Commit();
+                }
+                Ed.Regen();
+                Msg($"OFGREY: restored {restored} layer colour(s).");
+                return;
+            }
+
+            // Apply
+            int greyed = 0, hardCoded = 0;
+            using (Doc.LockDocument())
+            using (var tr = Doc.Database.TransactionManager.StartTransaction())
+            {
+                var db = Doc.Database;
+                var nod = (DBDictionary)tr.GetObject(db.NamedObjectsDictionaryId, OpenMode.ForRead);
+                if (nod.Contains(BackupKey)) { Msg("OFGREY: already applied. Run OFGREY Restore first."); tr.Commit(); return; }
+
+                var b = new Batch(db, tr);
+                var ofLayers = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Defpoints" };
+                foreach (var sys in Systems.All)
+                {
+                    ofLayers.Add(Systems.BodyLayer(sys));
+                    ofLayers.Add(Systems.CenterLayer(sys));
+                    ofLayers.Add(Systems.TagLayer(sys));
+                    ofLayers.Add(Systems.PathLayer(sys));
+                    ofLayers.Add(Systems.InsulationLayer(sys));
+                }
+                foreach (var code in new[] { "IRR", "SOIL", "WST", "VENT", "RAIN", "FH", "SPR", "FM" })
+                {
+                    var sys = Systems.Get(code);
+                    ofLayers.Add(Systems.BodyLayer(sys));
+                    ofLayers.Add(Systems.CenterLayer(sys));
+                    ofLayers.Add(Systems.TagLayer(sys));
+                    ofLayers.Add(Systems.PathLayer(sys));
+                    ofLayers.Add(Systems.InsulationLayer(sys));
+                }
+                foreach (var p in b.Paths)
+                {
+                    if (tr.GetObject(p.Id, OpenMode.ForRead) is Entity pe) ofLayers.Add(pe.Layer);
+                }
+                foreach (var kv in b.Gens)
+                {
+                    foreach (var gid in kv.Value)
+                        if (!gid.IsNull && !gid.IsErased && tr.GetObject(gid, OpenMode.ForRead) is Entity ge)
+                            ofLayers.Add(ge.Layer);
+                }
+
+                db.Visretain = true;
+                var lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+                var greyLayerSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var backupValues = new List<TypedValue>();
+                var greyCol = Autodesk.AutoCAD.Colors.Color.FromColorIndex(Autodesk.AutoCAD.Colors.ColorMethod.ByAci, 8);
+                foreach (ObjectId lid in lt)
+                {
+                    var lr = (LayerTableRecord)tr.GetObject(lid, OpenMode.ForRead);
+                    if (ofLayers.Contains(lr.Name)) continue;
+                    string spec = lr.Color.ColorMethod == Autodesk.AutoCAD.Colors.ColorMethod.ByColor
+                        ? $"RGB:{lr.Color.Red},{lr.Color.Green},{lr.Color.Blue}"
+                        : $"ACI:{lr.Color.ColorIndex}";
+                    backupValues.Add(new TypedValue((int)DxfCode.Text, lr.Name + "|" + spec));
+                    lr.UpgradeOpen();
+                    lr.Color = greyCol;
+                    greyLayerSet.Add(lr.Name);
+                    greyed++;
+                }
+
+                if (backupValues.Count > 0)
+                {
+                    nod.UpgradeOpen();
+                    var xr = new Xrecord { Data = new ResultBuffer(backupValues.ToArray()) };
+                    nod.SetAt(BackupKey, xr);
+                    tr.AddNewlyCreatedDBObject(xr, true);
+                }
+
+                var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+                var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+                foreach (ObjectId eid in ms)
+                {
+                    if (eid.IsNull || eid.IsErased) continue;
+                    if (tr.GetObject(eid, OpenMode.ForRead) is not Entity ent) continue;
+                    if (!greyLayerSet.Contains(ent.Layer)) continue;
+                    if (RunData.IsPath(ent) || RunData.GenOwner(ent) != null) continue;
+                    if (ent.ColorIndex != 256) hardCoded++;
+                }
+                tr.Commit();
+            }
+            Ed.Regen();
+            Msg($"OFGREY: set {greyed} layer(s) to ACI 8 (VISRETAIN=1, OFluid layers untouched)." +
+                (hardCoded > 0 ? $" Note: {hardCoded} entity/entities have hard-coded non-ByLayer colours." : ""));
+        }
+
+        /// <summary>Bill of Quantities: lengths (m), duct area/gauge/weight (m2, kg), fittings (true A->B sizes), and valves to Excel .xlsx, AutoCAD Table, and/or UTF-8 CSV.</summary>
         [CommandMethod("OFBOQ", CommandFlags.Modal)]
         public void Boq()
         {
@@ -534,26 +962,34 @@ namespace OFluid
                 var b = new Batch(Doc.Database, tr);
                 uScale = b.Scale;
                 ps = b.PlotScale > 0 ? b.PlotScale : 100.0;
+                double wf = DuctGaugeCatalog.Current.WasteFactor;
                 foreach (var p in b.Paths)
                 {
                     if (p.D == null) continue;
                     var sys = Systems.Get(p.Data.System);
                     double lenM = p.Length * b.MmPerUnit / 1000.0;
+                    double riseM = (RunGraph.IsRiser(p.Data.StartEvt) ? Math.Max(0, p.Data.StartRiseM) : 0)
+                                 + (RunGraph.IsRiser(p.Data.EndEvt) ? Math.Max(0, p.Data.EndRiseM) : 0);
+                    double totalM = lenM + riseM;
                     if (p.Data.IsFlex)
                     {
                         report.Add(sys.Discipline, sys.Code, "Flex", "Flexible duct", p.D.Label, "m", lenM);
                     }
                     else if (p.D.Fam.IsDuct)
                     {
-                        report.Add(sys.Discipline, sys.Code, "Duct", p.D.Fam.ShortName, p.D.Label, "m", lenM);
-                        report.Add(sys.Discipline, sys.Code, "Duct", p.D.Fam.ShortName + " sheet area", p.D.Label, "m2", BoqBuilder.DuctAreaM2(p.D, lenM));
+                        var (ga, thk, kgM2) = DuctGaugeCatalog.Lookup(p.D);
+                        double areaM2 = BoqBuilder.DuctAreaM2(p.D, totalM);
+                        report.Add(sys.Discipline, sys.Code, "Duct", p.D.Fam.ShortName, p.D.Label, "m", totalM);
+                        report.Add(sys.Discipline, sys.Code, "Duct", $"{p.D.Fam.ShortName} sheet area ({ga} ga)", p.D.Label, "m2", areaM2);
+                        report.Add(sys.Discipline, sys.Code, "Duct", $"{p.D.Fam.ShortName} weight ({ga} ga)", p.D.Label, "kg", areaM2 * wf * kgM2);
+                        report.AddDuctGauge(sys.Code, ga, thk, kgM2, areaM2, wf);
                     }
                     else
                     {
-                        report.Add(sys.Discipline, sys.Code, "Pipe", p.D.Fam.ShortName, p.D.Label, "m", lenM);
+                        report.Add(sys.Discipline, sys.Code, "Pipe", p.D.Fam.ShortName, p.D.Label, "m", totalM);
                     }
                     if (p.Data.InsulationMm > 0)
-                        report.Add(sys.Discipline, sys.Code, "Insulation", $"Insulation {p.Data.InsulationMm:0} mm", p.D.Label, "m", lenM);
+                        report.Add(sys.Discipline, sys.Code, "Insulation", $"Insulation {p.Data.InsulationMm:0} mm", p.D.Label, "m", p.Data.IsFlex ? lenM : totalM);
 
                     string hs = p.H.ToString();
                     if (b.Gens.TryGetValue(hs, out var gens))
@@ -564,7 +1000,8 @@ namespace OFluid
                             var ge = tr.GetObject(gid, OpenMode.ForRead);
                             var role = RunData.GenRole(ge) ?? "";
                             string cat = role.StartsWith("VALVE", StringComparison.OrdinalIgnoreCase) ? "Valve" : "Fitting";
-                            report.Add(sys.Discipline, sys.Code, cat, BoqBuilder.DescribeRole(role), p.D.Label, "nos", 1);
+                            string sz = BoqBuilder.ExtractRoleSize(role, p.D.Label);
+                            report.Add(sys.Discipline, sys.Code, cat, BoqBuilder.DescribeRole(role), sz, "nos", 1);
                         }
                     }
                 }
@@ -572,14 +1009,31 @@ namespace OFluid
             }
 
             foreach (var line in report.ToSummaryLines()) Msg(line);
+            Msg(BoqReport.MeasurementNote);
             if (report.Items.Count == 0) return;
 
-            var ok = Ed.GetKeywords(new PromptKeywordOptions("\nOutput [Table/CSV/Both/Cancel] <Both>: ", "Table CSV Both Cancel") { AllowNone = true });
+            var ok = Ed.GetKeywords(new PromptKeywordOptions("\nOutput [Table/Xlsx/CSV/All/None] <Xlsx>: ", "Table Xlsx CSV All None") { AllowNone = true });
             if (ok.Status == PromptStatus.Cancel) return;
-            string mode = ok.Status == PromptStatus.OK ? ok.StringResult : "Both";
-            if (mode == "Cancel") return;
+            string mode = ok.Status == PromptStatus.OK ? ok.StringResult : "Xlsx";
+            if (mode == "None") return;
 
-            if (mode is "CSV" or "Both")
+            if (mode is "Xlsx" or "All")
+            {
+                var defXlsx = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "OFluid_BOQ.xlsx");
+                var pr = Ed.GetString(new PromptStringOptions($"\nExcel .xlsx path <{defXlsx}>: ") { AllowSpaces = true });
+                if (pr.Status == PromptStatus.OK)
+                {
+                    var path = string.IsNullOrWhiteSpace(pr.StringResult) ? defXlsx : pr.StringResult.Trim().Trim('"');
+                    try
+                    {
+                        XlsxWriter.Write(path, report.ToXlsxSheets());
+                        Msg("BOQ Excel workbook written to " + path);
+                    }
+                    catch (System.Exception ex) { Msg("XLSX write failed: " + ex.Message); }
+                }
+            }
+
+            if (mode is "CSV" or "All")
             {
                 var defPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "OFluid_BOQ.csv");
                 var pr = Ed.GetString(new PromptStringOptions($"\nCSV file path <{defPath}>: ") { AllowSpaces = true });
@@ -589,14 +1043,14 @@ namespace OFluid
                     try
                     {
                         Directory.CreateDirectory(Path.GetDirectoryName(path) ?? ".");
-                        File.WriteAllText(path, report.ToCsv());
-                        Msg("BOQ CSV written to " + path);
+                        File.WriteAllText(path, report.ToCsv(), new UTF8Encoding(true));
+                        Msg("BOQ CSV (UTF-8 BOM) written to " + path);
                     }
                     catch (System.Exception ex) { Msg("CSV write failed: " + ex.Message); }
                 }
             }
 
-            if (mode is "Table" or "Both")
+            if (mode is "Table" or "All")
             {
                 var ptRes = Ed.GetPoint(new PromptPointOptions("\nInsertion point for BOQ table: "));
                 if (ptRes.Status != PromptStatus.OK) return;
@@ -605,23 +1059,25 @@ namespace OFluid
                 using (var tr = Doc.Database.TransactionManager.StartTransaction())
                 {
                     var db = Doc.Database;
+                    bool inPaper = !db.TileMode && db.CurrentSpaceId != SymbolUtilityServices.GetBlockModelSpaceId(db);
+                    double tblUnit = inPaper ? 1.0 : ps * uScale;
                     var tbl = new Table
                     {
                         TableStyle = db.Tablestyle,
                         Position = ptRes.Value.TransformBy(Ed.CurrentUserCoordinateSystem),
                     };
-                    tbl.SetSize(items.Count + 2, 7);
-                    double mar = 1.0 * ps * uScale;
+                    tbl.SetSize(items.Count + 3, 7);
+                    double mar = 1.0 * tblUnit;
                     #pragma warning disable CS0618
-                    for (int r = 0; r < items.Count + 2; r++)
+                    for (int r = 0; r < items.Count + 3; r++)
                         for (int c = 0; c < 7; c++)
                             tbl.SetMargin(r, c, CellMargins.Top | CellMargins.Bottom | CellMargins.Left | CellMargins.Right, mar);
                     #pragma warning restore CS0618
-                    double rowH = 8.0 * ps * uScale;
-                    double txtH = 2.6 * ps * uScale;
+                    double rowH = 8.0 * tblUnit;
+                    double txtH = 2.6 * tblUnit;
                     tbl.SetRowHeight(rowH * 1.2);
-                    double[] widths = { 34, 18, 22, 56, 24, 16, 22 };
-                    for (int c = 0; c < widths.Length; c++) tbl.Columns[c].Width = widths[c] * ps * uScale;
+                    double[] widths = { 34, 18, 22, 58, 30, 16, 22 };
+                    for (int c = 0; c < widths.Length; c++) tbl.Columns[c].Width = widths[c] * tblUnit;
                     tbl.MergeCells(CellRange.Create(tbl, 0, 0, 0, 6));
                     tbl.Cells[0, 0].TextString = "OFluid Bill of Quantities (Ozil)";
                     tbl.Cells[0, 0].TextHeight = txtH * 1.2;
@@ -644,6 +1100,10 @@ namespace OFluid
                         tbl.Cells[r + 2, 6].TextString = it.Quantity.ToString("0.00", CultureInfo.InvariantCulture);
                         for (int c = 0; c < 7; c++) tbl.Cells[r + 2, c].TextHeight = txtH * 0.9;
                     }
+                    int footerRow = items.Count + 2;
+                    tbl.MergeCells(CellRange.Create(tbl, footerRow, 0, footerRow, 6));
+                    tbl.Cells[footerRow, 0].TextString = BoqReport.MeasurementNote;
+                    tbl.Cells[footerRow, 0].TextHeight = txtH * 0.72;
                     tbl.GenerateLayout();
                     var space = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForWrite);
                     space.AppendEntity(tbl);

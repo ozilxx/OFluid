@@ -187,13 +187,23 @@ namespace OFluid
 
         internal static void ReverseRun(Polyline pl, RunData d, double mmPerUnit)
         {
+            var segLensMm = new List<double>();
+            for (int i = 0; i < pl.NumberOfVertices - 1; i++)
+                segLensMm.Add(pl.GetPoint2dAt(i).GetDistanceTo(pl.GetPoint2dAt(i + 1)) * mmPerUnit);
             double lenMm = pl.Length * mmPerUnit;
             var pts = new List<Point2d>();
             for (int i = pl.NumberOfVertices - 1; i >= 0; i--) pts.Add(pl.GetPoint2dAt(i));
             SetPts(pl, pts);
             (d.StartEvt, d.EndEvt) = (d.EndEvt, d.StartEvt);
+            (d.StartRiseM, d.EndRiseM) = (d.EndRiseM, d.StartRiseM);
+            d.FlipFlow = !d.FlipFlow;
             foreach (var t in d.Tees) t.Dist = Math.Round(lenMm - t.Dist, 1);
-            foreach (var v in d.Valves) v.Dist = Math.Round(lenMm - v.Dist, 1);
+            foreach (var v in d.Valves)
+            {
+                v.Dist = Math.Round(lenMm - v.Dist, 1);
+                v.Flags = GeometryMath.ToggleFlag(v.Flags, 'F');
+            }
+            d.Breaks = GeometryMath.ReverseBreaks(d.Breaks, segLensMm);
         }
 
         internal static string AskSize(Family fam, string current)
@@ -304,7 +314,7 @@ namespace OFluid
                         }
                     case "Tag":
                         {
-                            var k = new PromptKeywordOptions("\nAuto tag [On/Off/Suffix/MLeader]", "On Off Suffix MLeader");
+                            var k = new PromptKeywordOptions("\nAuto tag [ON/OFF/Suffix/MLeader]", "ON OFF Suffix MLeader");
                             var kr = Ed.GetKeywords(k); if (kr.Status != PromptStatus.OK) break;
                             if (kr.StringResult == "Suffix")
                             {
@@ -312,7 +322,7 @@ namespace OFluid
                                 if (sr.Status == PromptStatus.OK) s.TagSuffix = sr.StringResult == "." ? "" : sr.StringResult;
                             }
                             else if (kr.StringResult == "MLeader") s.UseMLeader = !s.UseMLeader;
-                            else s.AutoTag = kr.StringResult == "On";
+                            else s.AutoTag = string.Equals(kr.StringResult, "ON", StringComparison.OrdinalIgnoreCase);
                             Settings.Save();
                             break;
                         }
@@ -361,6 +371,10 @@ namespace OFluid
 
         public static void ApplyCenterlineVisibility(Document doc)
         {
+            var centerLayers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var sys in Systems.All) centerLayers.Add(Systems.CenterLayer(sys));
+            foreach (var code in new[] { "IRR", "SOIL", "WST", "VENT", "RAIN", "FH", "SPR", "FM" })
+                centerLayers.Add(Systems.CenterLayer(Systems.Get(code)));
             using (doc.LockDocument())
             using (var tr = doc.Database.TransactionManager.StartTransaction())
             {
@@ -369,7 +383,8 @@ namespace OFluid
                 foreach (ObjectId id in lt)
                 {
                     var l = (LayerTableRecord)tr.GetObject(id, OpenMode.ForRead);
-                    if (l.Name.StartsWith("OF-") && l.Name.EndsWith(suf) && l.IsOff == Settings.Current.ShowCenterline)
+                    bool isCenter = centerLayers.Contains(l.Name) || (l.Name.StartsWith("OF-") && l.Name.EndsWith(suf));
+                    if (isCenter && l.IsOff == Settings.Current.ShowCenterline)
                     {
                         l.UpgradeOpen(); l.IsOff = !Settings.Current.ShowCenterline;
                     }
@@ -398,10 +413,14 @@ namespace OFluid
             }
 
             var pts = new List<Point3d>();
+            var rawPts = new List<Point3d>();
+            bool startedSnapped = false;
             var runId = ObjectId.Null;
             int keep = 0;
             var otherLevel = ObjectId.Null;
-            Msg($"OFluid [{UnitScale.Label(unit)}]: {Systems.Get(data.System)} - {fam.ShortName} {data.SizeKey} | Justify {s.Justification}{(s.WallOffsetMm != 0 ? $" +{s.WallOffsetMm:0} mm" : "")}");
+            string elBanner = data.Elevation.HasValue ? $" | {LevelModel.NormalizeRef(data.ElevRef, fam.IsDuct)} {LevelModel.FormatElev(data.Elevation.Value, data.ElevRef)}" : "";
+            string insBanner = data.InsulationMm > 0 ? $" | INS {data.InsulationMm:0} mm" : "";
+            Msg($"OFluid [{UnitScale.Label(unit)}]: {Systems.Get(data.System)} - {fam.ShortName} {data.SizeKey} | Justify {s.Justification}{(s.WallOffsetMm != 0 ? $" +{s.WallOffsetMm:0} mm" : "")}{elBanner}{insBanner}");
 
             void Commit(Action<Transaction> act)
             {
@@ -412,15 +431,25 @@ namespace OFluid
             RunData Fresh(RunData d)
             {
                 var n = d.Clone();
-                n.StartEvt = VEvt.None; n.EndEvt = VEvt.None; n.Tees.Clear(); n.Valves.Clear(); n.Breaks.Clear();
+                n.StartEvt = VEvt.None; n.EndEvt = VEvt.None; n.StartRiseM = 0; n.EndRiseM = 0;
+                n.Tees.Clear(); n.Valves.Clear(); n.Breaks.Clear();
                 return n;
             }
 
-            void NewRunFromLast(RunData d)
+            void NewRunFromLast(RunData d, bool keepWallRef = false)
             {
                 var last = pts.Count > 0 ? pts[pts.Count - 1] : (Point3d?)null;
-                pts.Clear(); runId = ObjectId.Null; keep = 0;
-                if (last.HasValue) pts.Add(last.Value);
+                var lastRaw = rawPts.Count > 0 ? rawPts[rawPts.Count - 1] : last;
+                pts.Clear(); rawPts.Clear(); runId = ObjectId.Null; keep = 0;
+                if (keepWallRef)
+                {
+                    if (lastRaw.HasValue) { pts.Add(lastRaw.Value); rawPts.Add(lastRaw.Value); }
+                }
+                else
+                {
+                    startedSnapped = true;
+                    if (last.HasValue) { pts.Add(last.Value); rawPts.Add(last.Value); }
+                }
                 data = d;
             }
 
@@ -431,6 +460,15 @@ namespace OFluid
                 bool hit = Generator.HostAt(b, b.Find(runAtPoint), new Point2d(wcs.X, wcs.Y), out _, out _, out _) != null;
                 tr.Commit();
                 return hit;
+            }
+
+            void AdoptBranchContext(RunData other)
+            {
+                data.System = other.System;
+                var otherFam = Catalog.Get(other.FamilyId);
+                var myFam = Catalog.Get(data.FamilyId);
+                bool bothDucts = otherFam?.IsDuct == true && myFam?.IsDuct == true;
+                if (other.FamilyId != data.FamilyId && !bothDucts) { data.FamilyId = other.FamilyId; data.SizeKey = other.SizeKey; }
             }
 
             void StartOn(Point3d at, SnapInfo si)
@@ -450,9 +488,14 @@ namespace OFluid
                     // If this port sits on the body of a matching host run, keep the new branch separate so a 4-way Cross (or two wyes) forms.
                     if (ev == VEvt.None && OnOtherRunBody(at, si.Run))
                     {
-                        data.System = other.System;
-                        if (other.FamilyId != data.FamilyId) { data.FamilyId = other.FamilyId; data.SizeKey = other.SizeKey; }
+                        AdoptBranchContext(other);
                         Msg("  -> new branch at existing junction.");
+                        return;
+                    }
+                    if (other.IsFlex != data.IsFlex)
+                    {
+                        AdoptBranchContext(other);
+                        Msg("  -> starting separate run from flex/rigid end.");
                         return;
                     }
                     bool sameFam = other.FamilyId == data.FamilyId;
@@ -468,11 +511,13 @@ namespace OFluid
                     {
                         var pl = (Polyline)tr.GetObject(id, OpenMode.ForWrite);
                         var d = RunData.Read(pl);
-                        if (si.Port == 0) { ReverseRun(pl, d, mmPerUnit); d.Write(pl); }
+                        if (si.Port == 0) { ReverseRun(pl, d, mmPerUnit); Engine.ForgetLastPts(id); d.Write(pl); }
                         for (int i = 0; i < pl.NumberOfVertices; i++) { var v = pl.GetPoint2dAt(i); loaded.Add(new Point3d(v.X, v.Y, pl.Elevation)); }
                         data = d;
                     });
-                    pts.Clear(); pts.AddRange(loaded); runId = id; keep = pts.Count;
+                    pts.Clear(); pts.AddRange(loaded);
+                    rawPts.Clear(); rawPts.AddRange(loaded);
+                    runId = id; keep = pts.Count;
                     Msg($"  -> continuing run ({data.SizeKey} {data.System}).");
                     return;
                 }
@@ -483,8 +528,7 @@ namespace OFluid
                     Msg($"  -> branch from tee {si.TeeKind.ToString().ToLower()}, size {data.SizeKey}.");
                     return;
                 }
-                data.System = other.System;
-                if (other.FamilyId != data.FamilyId) { data.FamilyId = other.FamilyId; data.SizeKey = other.SizeKey; }
+                AdoptBranchContext(other);
             }
 
             while (true)
@@ -501,8 +545,10 @@ namespace OFluid
                     : "\nNext point <finish>: ";
 
                 BuildSnapCache(runId, pts.Count == 0 ? ObjectId.Null : otherLevel, out double snapS, out var snapRuns);
-                var jig = new RunDrawJig(pts.Count > 0, pts.Count > 0 ? pts[pts.Count - 1] : Point3d.Origin,
-                    curDims, data.InsulationMm, snapS, s.Justification, s.WallOffsetMm, sysRgb, prText, kws,
+                string activeJust = startedSnapped ? "C" : s.Justification;
+                var jigBase = rawPts.Count > 0 ? rawPts[rawPts.Count - 1] : Point3d.Origin;
+                var jig = new RunDrawJig(rawPts.Count > 0, jigBase,
+                    curDims, data.InsulationMm, snapS, activeJust, s.WallOffsetMm, sysRgb, prText, kws,
                     p => QuickSnap(p, snapS, snapRuns));
 
                 var jr = Ed.Drag(jig);
@@ -517,7 +563,7 @@ namespace OFluid
                                 var k = AskSize(curFam, data.SizeKey);
                                 if (k == null || k == data.SizeKey) break;
                                 if (runId.IsNull) data.SizeKey = k;
-                                else { var d = Fresh(data); d.SizeKey = k; NewRunFromLast(d); }
+                                else { var d = Fresh(data); d.SizeKey = k; NewRunFromLast(d, keepWallRef: !startedSnapped); }
                                 Msg($"Size {k}{(pts.Count > 0 ? " - reducer added at change point" : "")}.");
                                 break;
                             }
@@ -558,13 +604,27 @@ namespace OFluid
                                     Msg(data.StartEvt == VEvt.None ? "Start event removed." : $"Run starts with {word}.");
                                     break;
                                 }
+                                double riseH = 0;
+                                if (ev == VEvt.Up || ev == VEvt.Down)
+                                {
+                                    var hr = Ed.GetDouble(new PromptDoubleOptions("\nRise/drop height in m (Enter=0) <0>: ") { AllowNegative = false, DefaultValue = 0 });
+                                    if (hr.Status == PromptStatus.OK) riseH = hr.Value;
+                                }
                                 var rid = runId; var dd = data;
-                                Commit(tr => { var pl = (Polyline)tr.GetObject(rid, OpenMode.ForWrite); dd.EndEvt = ev; dd.Write(pl); });
+                                Commit(tr =>
+                                {
+                                    var pl = (Polyline)tr.GetObject(rid, OpenMode.ForWrite);
+                                    dd.EndEvt = ev;
+                                    if (riseH > 1e-6) dd.EndRiseM = riseH;
+                                    dd.Write(pl);
+                                });
                                 if (ev == VEvt.Both || ev == VEvt.Cap) { Msg($"{word} added."); return; }
                                 var nd = Fresh(data);
+                                if (nd.Elevation.HasValue && riseH > 1e-6)
+                                    nd.Elevation += ev == VEvt.Up ? riseH : -riseH;
                                 NewRunFromLast(nd);
                                 otherLevel = rid;
-                                Msg($"{word} added. Continue on {(ev == VEvt.Up ? "upper" : "lower")} level (Enter to finish).");
+                                Msg($"{word} added{(riseH > 1e-6 ? $" ({riseH:0.##} m)" : "")}. Continue on {(ev == VEvt.Up ? "upper" : "lower")} level (Enter to finish).");
                                 break;
                             }
                         case "Undo":
@@ -572,11 +632,24 @@ namespace OFluid
                                 if (pts.Count == 0) break;
                                 if (!runId.IsNull && pts.Count <= keep) { Msg("Nothing more to undo in this command."); break; }
                                 pts.RemoveAt(pts.Count - 1);
+                                if (rawPts.Count > 0) rawPts.RemoveAt(rawPts.Count - 1);
                                 if (!runId.IsNull)
                                 {
                                     var id = runId;
                                     if (pts.Count < 2) { Commit(tr => tr.GetObject(id, OpenMode.ForWrite).Erase()); runId = ObjectId.Null; }
-                                    else Commit(tr => { var pl = (Polyline)tr.GetObject(id, OpenMode.ForWrite); pl.RemoveVertexAt(pl.NumberOfVertices - 1); });
+                                    else
+                                    {
+                                        double undoShift = startedSnapped ? 0 : jig.LateralShiftDu();
+                                        if (!startedSnapped && rawPts.Count >= 2)
+                                        {
+                                            var raw2d = rawPts.Select(p => new Pt2(p.X, p.Y)).ToList();
+                                            var shifted = Math.Abs(undoShift) > 1e-6 ? GeometryMath.ComputeParallelPath(raw2d, undoShift) : raw2d;
+                                            pts.Clear();
+                                            foreach (var sp in shifted) pts.Add(new Point3d(sp.X, sp.Y, rawPts[0].Z));
+                                            Commit(tr => { var pl = (Polyline)tr.GetObject(id, OpenMode.ForWrite); SetPts(pl, pts.Select(p => new Point2d(p.X, p.Y)).ToList()); });
+                                        }
+                                        else Commit(tr => { var pl = (Polyline)tr.GetObject(id, OpenMode.ForWrite); pl.RemoveVertexAt(pl.NumberOfVertices - 1); });
+                                    }
                                 }
                                 break;
                             }
@@ -589,35 +662,48 @@ namespace OFluid
                 var wcs = jig.CurrentPointWcs;
                 wcs = Snap(wcs, runId, pts.Count == 0 ? ObjectId.Null : otherLevel, out SnapInfo si);
 
-                // Apply justification shift perpendicular to segment when drawing freely (not snapping)
-                if (pts.Count > 0 && si == null && Math.Abs(jig.LateralShiftDu()) > 1e-6)
-                {
-                    var segV = wcs - pts[pts.Count - 1];
-                    if (segV.Length > 1e-4 * uScale)
-                    {
-                        var nrm = new Vector2d(segV.X, segV.Y).GetNormal().GetPerpendicularVector();
-                        var sv = new Vector3d(nrm.X * jig.LateralShiftDu(), nrm.Y * jig.LateralShiftDu(), 0);
-                        if (pts.Count == 1) pts[0] += sv;
-                        wcs += sv;
-                    }
-                }
-
                 if (pts.Count == 0)
                 {
+                    startedSnapped = si != null;
+                    rawPts.Add(wcs);
                     pts.Add(wcs);
                     if (si != null) StartOn(wcs, si);
                     continue;
                 }
                 if (si != null) Msg($"  -> connected to {si.What}.");
-                if (pts[pts.Count - 1].DistanceTo(wcs) < 1e-3 * uScale) continue;
-                pts.Add(wcs);
+                if (rawPts[rawPts.Count - 1].DistanceTo(wcs) < 1e-3 * uScale) continue;
+
+                double latShift = startedSnapped ? 0 : jig.LateralShiftDu();
+                if (!startedSnapped && si == null)
+                {
+                    rawPts.Add(wcs);
+                    var raw2d = rawPts.Select(p => new Pt2(p.X, p.Y)).ToList();
+                    var shifted = Math.Abs(latShift) > 1e-6 ? GeometryMath.ComputeParallelPath(raw2d, latShift) : raw2d;
+                    pts.Clear();
+                    foreach (var sp in shifted) pts.Add(new Point3d(sp.X, sp.Y, wcs.Z));
+                }
+                else if (!startedSnapped && si != null && Math.Abs(latShift) > 1e-6 && pts.Count >= 2)
+                {
+                    var shifted2d = pts.Select(p => new Pt2(p.X, p.Y)).ToList();
+                    var raw2d = rawPts.Select(p => new Pt2(p.X, p.Y)).ToList();
+                    var joined = GeometryMath.SnapEndToShiftedPath(shifted2d, raw2d, new Pt2(wcs.X, wcs.Y));
+                    pts.Clear();
+                    foreach (var sp in joined) pts.Add(new Point3d(sp.X, sp.Y, wcs.Z));
+                    rawPts.Add(wcs);
+                }
+                else
+                {
+                    rawPts.Add(wcs);
+                    pts.Add(wcs);
+                }
 
                 if (runId.IsNull)
                 {
-                    var p0 = pts[pts.Count - 2]; var p1 = pts[pts.Count - 1];
+                    var p0 = pts[0]; var p1 = pts[pts.Count - 1];
                     var d = data;
                     Commit(tr =>
                     {
+                        DrawingConfig.EnsureSaved(db, tr);
                         var sys = Systems.Get(d.System);
                         Generator.EnsureLayers(db, tr, sys);
                         RunData.EnsureApp(db, tr);
@@ -637,12 +723,26 @@ namespace OFluid
                 }
                 else
                 {
-                    var id = runId; var p1 = pts[pts.Count - 1];
-                    Commit(tr => { var pl = (Polyline)tr.GetObject(id, OpenMode.ForWrite); pl.AddVertexAt(pl.NumberOfVertices, new Point2d(p1.X, p1.Y), 0, 0, 0); });
+                    var id = runId;
+                    var finalPts = pts.Select(p => new Point2d(p.X, p.Y)).ToList();
+                    Commit(tr => { var pl = (Polyline)tr.GetObject(id, OpenMode.ForWrite); SetPts(pl, finalPts); });
                 }
 
+                bool mergeElevOk = true;
+                if (si?.Data != null && data.Elevation.HasValue && si.Data.Elevation.HasValue)
+                {
+                    var dMe = Catalog.Resolve(Catalog.Get(data.FamilyId), data.SizeKey);
+                    var dOt = Catalog.Resolve(Catalog.Get(si.Data.FamilyId), si.Data.SizeKey);
+                    if (dMe != null && dOt != null)
+                    {
+                        double cMe = LevelModel.ToCenterMm(data.Elevation.Value, LevelModel.NormalizeRef(data.ElevRef, dMe.Fam.IsDuct), dMe.H, dMe.WallMm);
+                        double cOt = LevelModel.ToCenterMm(si.Data.Elevation.Value, LevelModel.NormalizeRef(si.Data.ElevRef, dOt.Fam.IsDuct), dOt.H, dOt.WallMm);
+                        mergeElevOk = Math.Abs(cMe - cOt) <= Math.Abs(dMe.H - dOt.H) * 0.5 + 50.0;
+                    }
+                }
                 if (si != null && si.Port >= 0 && si.Run != runId && si.Data != null
                     && (si.Port == 0 ? si.Data.StartEvt : si.Data.EndEvt) == VEvt.None
+                    && si.Data.IsFlex == data.IsFlex && mergeElevOk
                     && si.Data.FamilyId == data.FamilyId && si.Data.SizeKey == data.SizeKey && si.Data.System == data.System
                     && !OnOtherRunBody(wcs, si.Run))
                 {
@@ -653,12 +753,17 @@ namespace OFluid
                         var op = (Polyline)tr.GetObject(other, OpenMode.ForWrite);
                         var d = RunData.Read(pl); var od = RunData.Read(op);
                         if (oport == 1) ReverseRun(op, od, mmPerUnit);
+                        int baseSegs = Math.Max(0, pl.NumberOfVertices - 1);
                         double lenMm = pl.Length * mmPerUnit;
                         for (int i = 1; i < op.NumberOfVertices; i++) pl.AddVertexAt(pl.NumberOfVertices, op.GetPoint2dAt(i), 0, 0, 0);
                         d.EndEvt = od.EndEvt;
+                        d.EndRiseM = od.EndRiseM;
                         foreach (var t in od.Tees) d.Tees.Add(new TeeEvt { Dist = Math.Round(t.Dist + lenMm, 1), Kind = t.Kind });
                         foreach (var v in od.Valves) d.Valves.Add(new ValveEvt { Dist = Math.Round(v.Dist + lenMm, 1), Type = v.Type, Flags = v.Flags });
+                        foreach (var brk in od.Breaks) d.Breaks.Add((brk.seg + baseSegs, brk.a, brk.b));
                         d.Tag = d.Tag || od.Tag;
+                        Engine.ForgetLastPts(me);
+                        Engine.ForgetLastPts(other);
                         d.Write(pl);
                         op.Erase();
                     });
@@ -683,8 +788,16 @@ namespace OFluid
             Edit(new[] { run }, (pl, d) =>
             {
                 double lenMm = pl.Length * mmPerUnit;
-                if (alongMm <= lenMm / 2) d.StartEvt = ev == VEvt.Cap && d.StartEvt == VEvt.Cap ? VEvt.None : ev;
-                else d.EndEvt = ev == VEvt.Cap && d.EndEvt == VEvt.Cap ? VEvt.None : ev;
+                if (alongMm <= lenMm / 2)
+                {
+                    d.StartEvt = ev == VEvt.Cap && d.StartEvt == VEvt.Cap ? VEvt.None : ev;
+                    d.StartRiseM = 0;
+                }
+                else
+                {
+                    d.EndEvt = ev == VEvt.Cap && d.EndEvt == VEvt.Cap ? VEvt.None : ev;
+                    d.EndRiseM = 0;
+                }
             });
         }
 
@@ -729,13 +842,19 @@ namespace OFluid
                     var dims = Catalog.Resolve(Catalog.Get(d.FamilyId), d.SizeKey);
                     if (dims == null) return;
                     double half = vt.Length(dims) * 0.5;
-                    double mmPerUnit = UnitScale.MmPerUnit(DrawingConfig.GetUnit(pl.Database, pl.Database.TransactionManager.TopTransaction));
-                    // Clamp within the picked straight segment away from interior elbows
+                    var tx = pl.Database.TransactionManager.TopTransaction;
+                    double mmPerUnit = UnitScale.MmPerUnit(DrawingConfig.GetUnit(pl.Database, tx));
+                    var bInfo = new Batch(pl.Database, tx).Find(pl.ObjectId);
+                    var pPts = bInfo != null && bInfo.Pts.Count >= 2 ? bInfo.Pts : null;
+                    int segCount = pPts != null ? pPts.Count - 1 : pl.NumberOfVertices - 1;
+                    int sIdx = Math.Max(0, Math.Min(segCount - 1, segIdx));
+                    Point2d PtAt(int idx) => pPts != null ? pPts[idx] : pl.GetPoint2dAt(idx);
+                    // Clamp within the picked pruned straight segment away from interior elbows
                     double segStart = 0;
-                    for (int i = 0; i < segIdx; i++) segStart += pl.GetPoint2dAt(i).GetDistanceTo(pl.GetPoint2dAt(i + 1)) * mmPerUnit;
-                    double segLen = pl.GetPoint2dAt(segIdx).GetDistanceTo(pl.GetPoint2dAt(segIdx + 1)) * mmPerUnit;
-                    double elbowPad = segIdx > 0 ? dims.E90 : 0;
-                    double elbowPadEnd = segIdx < pl.NumberOfVertices - 2 ? dims.E90 : 0;
+                    for (int i = 0; i < sIdx; i++) segStart += PtAt(i).GetDistanceTo(PtAt(i + 1)) * mmPerUnit;
+                    double segLen = PtAt(sIdx).GetDistanceTo(PtAt(sIdx + 1)) * mmPerUnit;
+                    double elbowPad = sIdx > 0 ? dims.E90 : 0;
+                    double elbowPadEnd = sIdx < segCount - 1 ? dims.E90 : 0;
                     double minAt = segStart + elbowPad + half;
                     double maxAt = segStart + segLen - elbowPadEnd - half;
                     if (maxAt < minAt)
@@ -761,8 +880,8 @@ namespace OFluid
             {
                 double lenMm = pl.Length * mmPerUnit;
                 var cands = new List<(double dist, Action act)>();
-                if (d.StartEvt != VEvt.None) cands.Add((alongMm, () => d.StartEvt = VEvt.None));
-                if (d.EndEvt != VEvt.None) cands.Add((lenMm - alongMm, () => d.EndEvt = VEvt.None));
+                if (d.StartEvt != VEvt.None) cands.Add((alongMm, () => { d.StartEvt = VEvt.None; d.StartRiseM = 0; }));
+                if (d.EndEvt != VEvt.None) cands.Add((lenMm - alongMm, () => { d.EndEvt = VEvt.None; d.EndRiseM = 0; }));
                 foreach (var t in d.Tees.ToList()) cands.Add((Math.Abs(t.Dist - alongMm), () => d.Tees.Remove(t)));
                 foreach (var v in d.Valves.ToList()) cands.Add((Math.Abs(v.Dist - alongMm), () => d.Valves.Remove(v)));
                 if (cands.Count == 0) { Msg("This run has no rise/drop, cap, or valve."); return; }
@@ -813,7 +932,7 @@ namespace OFluid
         {
             var runs = SelectRuns("Select pipes/ducts to tag/untag: ");
             if (runs.Count == 0) return;
-            var r = Ed.GetKeywords(new PromptKeywordOptions("\nTag [On/Off/Suffix/MLeader/MText]", "On Off Suffix MLeader MText") { AllowNone = false });
+            var r = Ed.GetKeywords(new PromptKeywordOptions("\nTag [ON/OFF/Suffix/MLeader/MText]", "ON OFF Suffix MLeader MText") { AllowNone = false });
             if (r.Status != PromptStatus.OK) return;
             if (r.StringResult == "Suffix")
             {
@@ -826,7 +945,7 @@ namespace OFluid
             else if (r.StringResult == "MText") Edit(runs, (pl, d) => { d.UseMLeader = false; d.Tag = true; });
             else
             {
-                bool on = r.StringResult == "On";
+                bool on = string.Equals(r.StringResult, "ON", StringComparison.OrdinalIgnoreCase);
                 Edit(runs, (pl, d) => d.Tag = on);
             }
         }
@@ -857,7 +976,8 @@ namespace OFluid
                     else if (!split) first.Add(v); else second.Add(v);
                 }
                 var d2 = d.Clone();
-                d.EndEvt = VEvt.None; d2.StartEvt = VEvt.None;
+                d.EndEvt = VEvt.None; d.EndRiseM = 0;
+                d2.StartEvt = VEvt.None; d2.StartRiseM = 0;
                 d.Breaks.Clear(); d2.Breaks.Clear();
                 d.Tees = d.Tees.Where(t => t.Dist < alongMm).ToList();
                 d2.Tees = d2.Tees.Where(t => t.Dist >= alongMm).Select(t => new TeeEvt { Dist = Math.Round(t.Dist - alongMm, 1), Kind = t.Kind }).ToList();
@@ -903,13 +1023,37 @@ namespace OFluid
         public void ReloadCatalog()
         {
             Catalog.Load();
-            using (Doc.LockDocument())
-            using (var tr = Doc.Database.TransactionManager.StartTransaction())
+            int removed = 0;
+            Engine.Suppress(() =>
             {
-                FittingGeo.RefreshBlocks(Doc.Database, tr);
-                tr.Commit();
-            }
-            Msg($"OFluid: {Catalog.Families.Count} families, {ValveCatalog.All.Count} valves loaded from {Catalog.Folder}.");
+                using (Doc.LockDocument())
+                using (var tr = Doc.Database.TransactionManager.StartTransaction())
+                {
+                    var b = new Batch(Doc.Database, tr);
+                    foreach (var kv in b.Gens)
+                    {
+                        foreach (var gid in kv.Value)
+                        {
+                            if (gid.IsNull || gid.IsErased || gid.ObjectClass.DxfName != "INSERT") continue;
+                            try
+                            {
+                                var ge = tr.GetObject(gid, OpenMode.ForRead) as Entity;
+                                if (ge == null) continue;
+                                var lr = (LayerTableRecord)tr.GetObject(ge.LayerId, OpenMode.ForRead);
+                                if (lr.IsLocked) continue;
+                                ge.UpgradeOpen();
+                                ge.Erase();
+                            }
+                            catch { }
+                        }
+                    }
+                    removed = FittingGeo.RefreshBlocks(Doc.Database, tr);
+                    tr.Commit();
+                }
+            });
+            Msg($"OFluid: {Catalog.Families.Count} families, {ValveCatalog.All.Count} valves loaded ({removed} fitting blocks refreshed).");
+            if (!string.IsNullOrEmpty(Catalog.LoadReport)) Msg("OFluid catalogue notes: " + Catalog.LoadReport);
+            Msg($"User override folder (upgrade-safe): {Catalog.UserFolder}");
             Engine.RegenAll(Doc);
         }
     }

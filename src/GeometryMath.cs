@@ -5,6 +5,9 @@ using System.Linq;
 
 namespace OFluid
 {
+    /// <summary>End event: Up / Down = elbow or tee turning up/down; Both = riser tee; Cap = closed end cap.</summary>
+    public enum VEvt { None = 0, Up = 1, Down = 2, Both = 3, Cap = 4 }
+
     public readonly struct Pt2
     {
         public readonly double X, Y;
@@ -22,6 +25,7 @@ namespace OFluid
 
     public sealed class RunExtras
     {
+        public int SchemaVersion = 21;
         public double? Elevation;
         public string ElevRef = "";
         public double Slope;
@@ -31,7 +35,23 @@ namespace OFluid
         public bool FlipFlow;
         public bool UseMLeader;
         public bool IsFlex;
+        public double StartRiseM;
+        public double EndRiseM;
         public List<(int seg, double a, double b)> Breaks = new();
+        public Dictionary<string, string> Unknown = new(StringComparer.OrdinalIgnoreCase);
+    }
+
+    public readonly struct JoinResult
+    {
+        public readonly bool Ok;
+        public readonly string Mode; // "Elbow" | "Bridge"
+        public readonly Pt2 TargetA;
+        public readonly Pt2 TargetB;
+        public readonly string Error;
+        public JoinResult(bool ok, string mode, Pt2 a, Pt2 b, string error = "")
+        {
+            Ok = ok; Mode = mode ?? ""; TargetA = a; TargetB = b; Error = error ?? "";
+        }
     }
 
     /// <summary>Pure 2D geometry helpers with zero AutoCAD dependencies (fully unit-tested).</summary>
@@ -245,10 +265,203 @@ namespace OFluid
             return res;
         }
 
+        public static (List<Pt2> before, List<Pt2> after) SplitPolylineAt(IReadOnlyList<Pt2> pts, double distMm)
+        {
+            var before = new List<Pt2>();
+            var after = new List<Pt2>();
+            if (pts == null || pts.Count < 2) return (before, after);
+            double total = TotalLength(pts);
+            double d = Math.Max(0, Math.Min(total, distMm));
+            double acc = 0;
+            bool splitDone = false;
+            AddIfFar(before, pts[0]);
+            for (int k = 0; k < pts.Count - 1; k++)
+            {
+                var a = pts[k];
+                var b = pts[k + 1];
+                double len = a.DistTo(b);
+                if (!splitDone && acc + len >= d - 1e-6)
+                {
+                    double s = Math.Max(0, Math.Min(len, d - acc));
+                    var sp = len < 1e-9 ? a : a + (b - a).Norm() * s;
+                    AddIfFar(before, sp);
+                    AddIfFar(after, sp);
+                    AddIfFar(after, b);
+                    splitDone = true;
+                }
+                else if (!splitDone)
+                {
+                    AddIfFar(before, b);
+                }
+                else
+                {
+                    AddIfFar(after, b);
+                }
+                acc += len;
+            }
+            if (!splitDone) AddIfFar(after, pts[pts.Count - 1]);
+            return (before, after);
+        }
+
+        public static List<string> SplitStringChunks(string raw, int maxChunk = 200)
+        {
+            var res = new List<string>();
+            if (string.IsNullOrEmpty(raw)) { res.Add(""); return res; }
+            int step = Math.Max(16, maxChunk);
+            for (int i = 0; i < raw.Length; i += step)
+                res.Add(raw.Substring(i, Math.Min(step, raw.Length - i)));
+            return res;
+        }
+
+        public static string JoinStringChunks(IEnumerable<string> chunks) =>
+            chunks == null ? "" : string.Concat(chunks);
+
+        public static List<(int seg, double a, double b)> ReverseBreaks(
+            IEnumerable<(int seg, double a, double b)> breaks, IReadOnlyList<double> segLensMm)
+        {
+            var res = new List<(int seg, double a, double b)>();
+            if (breaks == null || segLensMm == null || segLensMm.Count == 0) return res;
+            int nSegs = segLensMm.Count;
+            foreach (var (seg, a, b) in breaks)
+            {
+                if (seg < 0 || seg >= nSegs) continue;
+                double len = segLensMm[seg];
+                int ns = (nSegs - 1) - seg;
+                double na = Math.Max(0, Math.Min(len, len - b));
+                double nb = Math.Max(0, Math.Min(len, len - a));
+                if (nb > na + 0.1) res.Add((ns, Math.Round(na, 1), Math.Round(nb, 1)));
+            }
+            return res;
+        }
+
+        public static string ToggleFlag(string flags, char bit)
+        {
+            string cur = flags ?? "";
+            return cur.IndexOf(bit) >= 0 ? cur.Replace(bit.ToString(), "") : cur + bit;
+        }
+
+        /// <summary>Computes endpoint move targets to join two open run ends without merging metadata.</summary>
+        public static JoinResult ComputeJoinTarget(
+            IReadOnlyList<Pt2> ptsA, int portA,
+            IReadOnlyList<Pt2> ptsB, int portB,
+            double tolMm = 1.0, double flushLatMm = 0, double maxExtendMm = 50000)
+        {
+            if (ptsA == null || ptsA.Count < 2 || ptsB == null || ptsB.Count < 2)
+                return new JoinResult(false, "", default, default, "Invalid run geometry.");
+            var pA = portA == 0 ? ptsA[0] : ptsA[ptsA.Count - 1];
+            var nA = portA == 0 ? ptsA[1] : ptsA[ptsA.Count - 2];
+            var pB = portB == 0 ? ptsB[0] : ptsB[ptsB.Count - 1];
+            var nB = portB == 0 ? ptsB[1] : ptsB[ptsB.Count - 2];
+            var dA = (pA - nA).Norm();
+            var dB = (pB - nB).Norm();
+            if (dA.Length < 1e-6 || dB.Length < 1e-6)
+                return new JoinResult(false, "", default, default, "Zero-length end segment.");
+
+            if (pA.DistTo(pB) <= tolMm)
+            {
+                var mid0 = (pA + pB) * 0.5;
+                return new JoinResult(true, "Bridge", mid0, mid0);
+            }
+
+            double cross = Math.Abs(dA.Cross(dB));
+            if (cross >= 0.05)
+            {
+                var ix = LineIntersect(pA, dA, pB, dB);
+                if (!ix.HasValue)
+                    return new JoinResult(false, "", default, default, "Could not intersect run directions.");
+                var pt = ix.Value;
+                if (pt.DistTo(pA) > maxExtendMm || pt.DistTo(pB) > maxExtendMm)
+                    return new JoinResult(false, "", default, default, $"Intersection is beyond {maxExtendMm / 1000.0:0} m limit.");
+                if ((pt - nA).Dot(dA) <= tolMm || (pt - nB).Dot(dB) <= tolMm)
+                    return new JoinResult(false, "", default, default, "Joining would collapse an end segment.");
+                return new JoinResult(true, "Elbow", pt, pt);
+            }
+
+            // Collinear or parallel
+            if (dA.Dot(dB) > 0)
+                return new JoinResult(false, "", default, default, "Parallel ends face the same direction; pick opposing open ends.");
+            double lat = Math.Abs((pB - pA).Cross(dA));
+            var mid = (pA + pB) * 0.5;
+            if (lat <= tolMm * 2.0)
+            {
+                if ((mid - nA).Dot(dA) <= tolMm || (mid - nB).Dot(dB) <= tolMm)
+                    return new JoinResult(false, "", default, default, "Joining would collapse an end segment.");
+                return new JoinResult(true, "Bridge", mid, mid);
+            }
+            if (flushLatMm > tolMm && Math.Abs(lat - flushLatMm) <= tolMm * 4.0)
+            {
+                var tA = pA + dA * (mid - pA).Dot(dA);
+                var tB = pB + dB * (mid - pB).Dot(dB);
+                if ((tA - nA).Dot(dA) <= tolMm || (tB - nB).Dot(dB) <= tolMm)
+                    return new JoinResult(false, "", default, default, "Joining would collapse an end segment.");
+                return new JoinResult(true, "Bridge", tA, tB);
+            }
+            return new JoinResult(false, "", default, default, "Parallel runs are laterally offset; cannot join without an offset.");
+        }
+
+        /// <summary>Intersects the previous shifted segment with a line through snapPt parallel to the raw closing leg to avoid skew.</summary>
+        public static List<Pt2> SnapEndToShiftedPath(IReadOnlyList<Pt2> shiftedPts, IReadOnlyList<Pt2> rawPts, Pt2 snapPt)
+        {
+            var res = shiftedPts != null ? shiftedPts.ToList() : new List<Pt2>();
+            if (res.Count >= 2 && rawPts != null && rawPts.Count >= 1)
+            {
+                var legDir = (snapPt - rawPts[rawPts.Count - 1]).Norm();
+                var prevStart = res[res.Count - 2];
+                var prevEnd = res[res.Count - 1];
+                var prevDir = (prevEnd - prevStart).Norm();
+                if (legDir.Length > 1e-6 && prevDir.Length > 1e-6)
+                {
+                    var ix = LineIntersect(prevStart, prevDir, snapPt, legDir);
+                    if (ix.HasValue
+                        && (ix.Value - prevStart).Dot(prevDir) > 1e-3
+                        && ix.Value.DistTo(prevEnd) <= Math.Max(2000.0, prevStart.DistTo(prevEnd) * 4.0))
+                    {
+                        res[res.Count - 1] = ix.Value;
+                    }
+                }
+            }
+            AddIfFar(res, snapPt);
+            return res;
+        }
+
+        /// <summary>Shifts only the specified end segment laterally by delta along perpDir, intersecting the adjacent corner so the far end stays anchored.</summary>
+        public static List<Pt2> ShiftEndSegment(IReadOnlyList<Pt2> pts, int port, Pt2 perpDir, double delta)
+        {
+            var res = pts != null ? pts.ToList() : new List<Pt2>();
+            if (res.Count < 2 || Math.Abs(delta) < 1e-9) return res;
+            var sv = perpDir.Norm() * delta;
+            if (res.Count == 2)
+            {
+                res[0] = res[0] + sv;
+                res[1] = res[1] + sv;
+                return res;
+            }
+            int endIdx = port == 0 ? 0 : res.Count - 1;
+            int cornerIdx = port == 0 ? 1 : res.Count - 2;
+            int nextIdx = port == 0 ? 2 : res.Count - 3;
+            var endDir = (res[endIdx] - res[cornerIdx]).Norm();
+            var adjDir = (res[cornerIdx] - res[nextIdx]).Norm();
+            var shiftedEnd = res[endIdx] + sv;
+            if (Math.Abs(endDir.Cross(adjDir)) >= 0.05)
+            {
+                var ix = LineIntersect(shiftedEnd, endDir, res[nextIdx], adjDir);
+                if (ix.HasValue && (ix.Value - res[nextIdx]).Dot(adjDir) > 1e-3)
+                {
+                    res[endIdx] = shiftedEnd;
+                    res[cornerIdx] = ix.Value;
+                    return res;
+                }
+            }
+            res[endIdx] = shiftedEnd;
+            res[cornerIdx] = res[cornerIdx] + sv;
+            return res;
+        }
+
         public static string FormatExtras(RunExtras ex)
         {
             if (ex == null) return "";
             var parts = new List<string>();
+            if (ex.SchemaVersion > 0) parts.Add("v=" + ex.SchemaVersion.ToString(CultureInfo.InvariantCulture));
             if (ex.Elevation.HasValue) parts.Add("el=" + ex.Elevation.Value.ToString("0.###", CultureInfo.InvariantCulture));
             if (!string.IsNullOrWhiteSpace(ex.ElevRef)) parts.Add("ref=" + San(ex.ElevRef));
             if (Math.Abs(ex.Slope) > 1e-6) parts.Add("sl=" + ex.Slope.ToString("0.###", CultureInfo.InvariantCulture));
@@ -258,18 +471,28 @@ namespace OFluid
             if (ex.FlipFlow) parts.Add("flp=1");
             if (ex.UseMLeader) parts.Add("ml=1");
             if (ex.IsFlex) parts.Add("flx=1");
+            if (ex.StartRiseM > 1e-6) parts.Add("sr=" + ex.StartRiseM.ToString("0.###", CultureInfo.InvariantCulture));
+            if (ex.EndRiseM > 1e-6) parts.Add("er=" + ex.EndRiseM.ToString("0.###", CultureInfo.InvariantCulture));
             if (ex.Breaks != null && ex.Breaks.Count > 0)
             {
                 var bs = string.Join(",", ex.Breaks.Select(b =>
                     $"{b.seg}:{b.a.ToString("0.#", CultureInfo.InvariantCulture)}-{b.b.ToString("0.#", CultureInfo.InvariantCulture)}"));
                 parts.Add("brk=" + bs);
             }
+            if (ex.Unknown != null && ex.Unknown.Count > 0)
+            {
+                foreach (var kv in ex.Unknown.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
+                {
+                    string kk = San(kv.Key);
+                    if (kk.Length > 0) parts.Add(kk + "=" + San(kv.Value));
+                }
+            }
             return string.Join(";", parts);
         }
 
         public static RunExtras ParseExtras(string raw)
         {
-            var ex = new RunExtras();
+            var ex = new RunExtras { SchemaVersion = 2 };
             if (string.IsNullOrWhiteSpace(raw)) return ex;
             foreach (var tok in raw.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
             {
@@ -279,6 +502,9 @@ namespace OFluid
                 string v = tok.Substring(eq + 1).Trim();
                 switch (k)
                 {
+                    case "v":
+                        if (int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out int ver) && ver > 0) ex.SchemaVersion = ver;
+                        break;
                     case "el":
                         if (double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out double el)) ex.Elevation = el;
                         break;
@@ -296,6 +522,12 @@ namespace OFluid
                     case "flp": ex.FlipFlow = v == "1" || v == "true"; break;
                     case "ml": ex.UseMLeader = v == "1" || v == "true"; break;
                     case "flx": ex.IsFlex = v == "1" || v == "true"; break;
+                    case "sr":
+                        if (double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out double sr) && sr >= 0) ex.StartRiseM = sr;
+                        break;
+                    case "er":
+                        if (double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out double er) && er >= 0) ex.EndRiseM = er;
+                        break;
                     case "brk":
                         foreach (var bt in v.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries))
                         {
@@ -309,6 +541,9 @@ namespace OFluid
                                 && b > a)
                                 ex.Breaks.Add((seg, a, b));
                         }
+                        break;
+                    default:
+                        ex.Unknown[k] = v;
                         break;
                 }
             }

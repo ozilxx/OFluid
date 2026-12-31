@@ -21,6 +21,9 @@
     <Compile Include="..\..\src\Catalog.cs" Link="Catalog.cs" />
     <Compile Include="..\..\src\ValveCatalog.cs" Link="ValveCatalog.cs" />
     <Compile Include="..\..\src\GeometryMath.cs" Link="GeometryMath.cs" />
+    <Compile Include="..\..\src\LevelModel.cs" Link="LevelModel.cs" />
+    <Compile Include="..\..\src\RunGraph.cs" Link="RunGraph.cs" />
+    <Compile Include="..\..\src\XlsxWriter.cs" Link="XlsxWriter.cs" />
     <Compile Include="..\..\src\Boq.cs" Link="Boq.cs" />
   </ItemGroup>
 

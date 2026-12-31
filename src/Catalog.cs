@@ -23,6 +23,82 @@ namespace OFluid
         [JsonPropertyName("joint")] public string Joint { get; set; }
         [JsonPropertyName("cplX")] public double CplX { get; set; }
         [JsonPropertyName("cplZ")] public double CplZ { get; set; }
+        [JsonPropertyName("wallMm")] public double WallMm { get; set; }
+    }
+
+    public class DuctGaugeRule
+    {
+        [JsonPropertyName("maxSideMm")] public double MaxSideMm { get; set; }
+        [JsonPropertyName("gauge")] public int Gauge { get; set; }
+        [JsonPropertyName("thicknessMm")] public double ThicknessMm { get; set; }
+    }
+
+    public class DuctGaugeSchedule
+    {
+        [JsonPropertyName("note")] public string Note { get; set; } = "Editable project duct gauge schedule (not an automated SMACNA compliance certification).";
+        [JsonPropertyName("material")] public string Material { get; set; } = "Galvanised steel";
+        [JsonPropertyName("densityKgM3")] public double DensityKgM3 { get; set; } = 7850;
+        [JsonPropertyName("wasteFactor")] public double WasteFactor { get; set; } = 1.0;
+        [JsonPropertyName("rect")] public List<DuctGaugeRule> Rect { get; set; } = new();
+        [JsonPropertyName("round")] public List<DuctGaugeRule> Round { get; set; } = new();
+
+        public static DuctGaugeSchedule CreateDefault() => new()
+        {
+            Rect = new List<DuctGaugeRule>
+            {
+                new() { MaxSideMm = 300, Gauge = 26, ThicknessMm = 0.55 },
+                new() { MaxSideMm = 750, Gauge = 24, ThicknessMm = 0.70 },
+                new() { MaxSideMm = 1350, Gauge = 22, ThicknessMm = 0.85 },
+                new() { MaxSideMm = 2100, Gauge = 20, ThicknessMm = 1.00 },
+                new() { MaxSideMm = 99999, Gauge = 18, ThicknessMm = 1.30 },
+            },
+            Round = new List<DuctGaugeRule>
+            {
+                new() { MaxSideMm = 350, Gauge = 26, ThicknessMm = 0.55 },
+                new() { MaxSideMm = 630, Gauge = 24, ThicknessMm = 0.70 },
+                new() { MaxSideMm = 900, Gauge = 22, ThicknessMm = 0.85 },
+                new() { MaxSideMm = 1250, Gauge = 20, ThicknessMm = 1.00 },
+                new() { MaxSideMm = 99999, Gauge = 18, ThicknessMm = 1.30 },
+            },
+        };
+    }
+
+    public static class DuctGaugeCatalog
+    {
+        public static DuctGaugeSchedule Current { get; private set; } = DuctGaugeSchedule.CreateDefault();
+
+        public static void Reset() => Current = DuctGaugeSchedule.CreateDefault();
+
+        public static void Load(string folder)
+        {
+            try
+            {
+                var path = Path.Combine(folder ?? ".", "duct_gauges.json");
+                if (!File.Exists(path)) return;
+                var loaded = JsonSerializer.Deserialize<DuctGaugeSchedule>(
+                    File.ReadAllText(path),
+                    new JsonSerializerOptions { ReadCommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+                if (loaded == null) return;
+                if (loaded.DensityKgM3 <= 0) loaded.DensityKgM3 = 7850;
+                if (loaded.WasteFactor <= 0) loaded.WasteFactor = 1.0;
+                if (loaded.Rect == null || loaded.Rect.Count == 0) loaded.Rect = DuctGaugeSchedule.CreateDefault().Rect;
+                if (loaded.Round == null || loaded.Round.Count == 0) loaded.Round = DuctGaugeSchedule.CreateDefault().Round;
+                Current = loaded;
+            }
+            catch { }
+        }
+
+        public static (int gauge, double thicknessMm, double kgPerM2) Lookup(Dims d)
+        {
+            if (d == null || !d.Fam.IsDuct) return (0, 0, 0);
+            double maxSide = d.Fam.IsRect ? Math.Max(d.W, d.H) : d.W;
+            var table = d.Fam.IsRect ? Current.Rect : Current.Round;
+            var rule = table.OrderBy(r => r.MaxSideMm).FirstOrDefault(r => maxSide <= r.MaxSideMm)
+                       ?? table.OrderByDescending(r => r.MaxSideMm).FirstOrDefault()
+                       ?? new DuctGaugeRule { Gauge = 24, ThicknessMm = 0.70 };
+            double kgPerM2 = (rule.ThicknessMm / 1000.0) * Current.DensityKgM3;
+            return (rule.Gauge, rule.ThicknessMm, kgPerM2);
+        }
     }
 
     public class ReducerRow
@@ -88,6 +164,7 @@ namespace OFluid
         public double Red;          // default reducer length when this is the big end
         public string Joint = "";   // THR / GRV / BUTT / ""
         public double CplX, CplZ;   // grooved coupling housing OD / width
+        public double WallMm;       // optional pipe wall thickness (mm)
         public double R;            // ducts: centreline bend radius
 
         public bool Grooved => Joint == "GRV";
@@ -145,7 +222,33 @@ namespace OFluid
     {
         public static List<Family> Families { get; private set; } = new();
         public static string Folder { get; private set; }
+        public static string UserFolder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OFluid", "Catalogs");
         public static string LoadReport { get; private set; } = "";
+
+        static bool IsReservedJson(string fileName) =>
+            string.Equals(fileName, "layers.json", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(fileName, "duct_gauges.json", StringComparison.OrdinalIgnoreCase);
+
+        static void LoadFamiliesFrom(string dir, List<Family> list, List<string> report, bool allowOverride)
+        {
+            foreach (var f in Directory.GetFiles(dir, "*.json").OrderBy(x => x))
+            {
+                if (IsReservedJson(Path.GetFileName(f))) continue;
+                try
+                {
+                    var fam = JsonSerializer.Deserialize<Family>(File.ReadAllText(f), new JsonSerializerOptions { ReadCommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+                    if (fam?.Id == null) { report.Add($"skipped {Path.GetFileName(f)} (missing id)"); continue; }
+                    int existing = list.FindIndex(x => string.Equals(x.Id, fam.Id, StringComparison.OrdinalIgnoreCase));
+                    if (existing >= 0 && !allowOverride) { report.Add($"skipped {Path.GetFileName(f)} (duplicate id)"); continue; }
+                    if (fam.Disciplines != null)
+                        fam.Disciplines = fam.Disciplines.Select(Systems.NormalizeDiscipline).Distinct().ToList();
+                    foreach (var s in fam.Sizes) if (string.IsNullOrEmpty(s.Label)) s.Label = s.Key;
+                    if (existing >= 0) { list[existing] = fam; report.Add($"user override {fam.Id}"); }
+                    else list.Add(fam);
+                }
+                catch (Exception ex) { report.Add($"error in {Path.GetFileName(f)}: {ex.Message}"); }
+            }
+        }
 
         public static void Load(string customFolder = null)
         {
@@ -154,27 +257,27 @@ namespace OFluid
             string dir = customFolder ?? Path.Combine(Path.GetDirectoryName(typeof(Catalog).Assembly.Location) ?? ".", "Catalogs");
             Folder = dir;
             if (Directory.Exists(dir))
-            {
-                foreach (var f in Directory.GetFiles(dir, "*.json").OrderBy(x => x))
-                {
-                    if (string.Equals(Path.GetFileName(f), "layers.json", StringComparison.OrdinalIgnoreCase)) continue;
-                    try
-                    {
-                        var fam = JsonSerializer.Deserialize<Family>(File.ReadAllText(f), new JsonSerializerOptions { ReadCommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
-                        if (fam?.Id == null || list.Any(x => x.Id == fam.Id)) { report.Add($"skipped {Path.GetFileName(f)} (missing or duplicate id)"); continue; }
-                        if (fam.Disciplines != null)
-                            fam.Disciplines = fam.Disciplines.Select(Systems.NormalizeDiscipline).Distinct().ToList();
-                        foreach (var s in fam.Sizes) if (string.IsNullOrEmpty(s.Label)) s.Label = s.Key;
-                        list.Add(fam);
-                    }
-                    catch (Exception ex) { report.Add($"error in {Path.GetFileName(f)}: {ex.Message}"); }
-                }
-            }
-            else report.Add("Catalogs folder not found: " + dir);
-            Families = list;
+                LoadFamiliesFrom(dir, list, report, allowOverride: false);
+            else
+                report.Add("Catalogs folder not found: " + dir);
+
             try { LayerConfig.Load(dir); } catch (Exception ex) { report.Add("layers: " + ex.Message); }
+            try { DuctGaugeCatalog.Reset(); DuctGaugeCatalog.Load(dir); } catch (Exception ex) { report.Add("duct_gauges: " + ex.Message); }
             try { ValveCatalog.Load(dir); report.Add($"{ValveCatalog.All.Count} valve types"); }
             catch (Exception ex) { report.Add("valves: " + ex.Message); }
+
+            // Upgrade-safe user override folder (%APPDATA%\OFluid\Catalogs)
+            if (customFolder == null && Directory.Exists(UserFolder))
+            {
+                LoadFamiliesFrom(UserFolder, list, report, allowOverride: true);
+                if (File.Exists(Path.Combine(UserFolder, "layers.json")))
+                    try { LayerConfig.Load(UserFolder); } catch (Exception ex) { report.Add("user layers: " + ex.Message); }
+                if (File.Exists(Path.Combine(UserFolder, "duct_gauges.json")))
+                    try { DuctGaugeCatalog.Load(UserFolder); } catch (Exception ex) { report.Add("user duct_gauges: " + ex.Message); }
+                if (File.Exists(Path.Combine(UserFolder, "Valves", "valves.json")))
+                    try { ValveCatalog.MergeFrom(UserFolder); } catch (Exception ex) { report.Add("user valves: " + ex.Message); }
+            }
+            Families = list;
             LoadReport = string.Join("\n", report);
         }
 
@@ -244,6 +347,7 @@ namespace OFluid
             d.YRun = row.YRun > 0 ? row.YRun : d.TeeRun; d.YBranch = row.YBranch > 0 ? row.YBranch : d.TeeBranch * 1.25;
             d.Red = row.Red > 0 ? row.Red : row.Od;
             d.Joint = row.Joint ?? ""; d.CplX = row.CplX; d.CplZ = row.CplZ;
+            d.WallMm = row.WallMm;
             return d;
         }
 
@@ -254,7 +358,7 @@ namespace OFluid
             {
                 Key = r.Key, Label = r.Label, Od = r.Od * k, FitOd = r.FitOd * k, E90 = r.E90 * k, E45 = r.E45 * k,
                 TeeRun = r.TeeRun * k, TeeBranch = r.TeeBranch * k, YRun = r.YRun * k, YBranch = r.YBranch * k,
-                Red = r.Red * k, Joint = r.Joint, CplX = r.CplX * k, CplZ = r.CplZ * k,
+                Red = r.Red * k, Joint = r.Joint, CplX = r.CplX * k, CplZ = r.CplZ * k, WallMm = r.WallMm * k,
             };
         }
 

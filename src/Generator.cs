@@ -68,8 +68,10 @@ namespace OFluid
         public double PlotScale;
         public List<PathInfo> Paths = new();
         public Dictionary<ObjectId, PathInfo> ById = new();
+        public Dictionary<string, PathInfo> ByHandle = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, List<ObjectId>> Gens = new(StringComparer.OrdinalIgnoreCase);
         public List<string> Messages = new();
+        public RunGraph Graph;
 
         public Batch(Database db, Transaction tr)
         {
@@ -96,6 +98,41 @@ namespace OFluid
                 }
                 catch { }
             }
+            RebuildGraph();
+        }
+
+        public void RebuildGraph()
+        {
+            var gRuns = new List<GraphRun>(Paths.Count);
+            foreach (var p in Paths)
+            {
+                if (p.N < 2) continue;
+                var sys = Systems.Get(p.Data.System);
+                bool isDuct = p.D?.Fam.IsDuct ?? false;
+                double? centerMm = p.Data.Elevation.HasValue && p.D != null
+                    ? LevelModel.ToCenterMm(p.Data.Elevation.Value, LevelModel.NormalizeRef(p.Data.ElevRef, isDuct), p.D.H, p.D.WallMm)
+                    : null;
+                gRuns.Add(new GraphRun
+                {
+                    Id = p.H.ToString(),
+                    HandleVal = (ulong)p.H.Value,
+                    FamilyId = p.Data.FamilyId ?? "",
+                    IsDuct = isDuct,
+                    IsRect = p.D?.Fam.IsRect ?? false,
+                    SizeKey = p.Data.SizeKey ?? "",
+                    WidthMm = p.D?.W ?? 0,
+                    HeightMm = p.D?.H ?? 0,
+                    System = p.Data.System ?? "",
+                    Discipline = sys.Discipline,
+                    CenterElevMm = centerMm,
+                    IsFlex = p.Data.IsFlex,
+                    StartEvt = p.Data.StartEvt,
+                    EndEvt = p.Data.EndEvt,
+                    PtsMm = p.Pts.Select(pt => new Pt2(pt.X * MmPerUnit, pt.Y * MmPerUnit)).ToList(),
+                    VertTeeDistsMm = p.Data.Tees.Select(t => t.Dist).ToList(),
+                });
+            }
+            Graph = RunGraph.Build(gRuns, Generator.TolMm);
         }
 
         PathInfo Add(Polyline pl)
@@ -122,11 +159,12 @@ namespace OFluid
             p.MinX = p.Pts.Min(q => q.X); p.MaxX = p.Pts.Max(q => q.X);
             p.MinY = p.Pts.Min(q => q.Y); p.MaxY = p.Pts.Max(q => q.Y);
             p.D = Catalog.Resolve(Catalog.Get(p.Data.FamilyId), p.Data.SizeKey);
-            Paths.Add(p); ById[p.Id] = p;
+            Paths.Add(p); ById[p.Id] = p; ByHandle[p.H.ToString()] = p;
             return p;
         }
 
         public PathInfo Find(ObjectId id) => ById.TryGetValue(id, out var p) ? p : null;
+        public PathInfo FindByHandle(string h) => !string.IsNullOrEmpty(h) && ByHandle.TryGetValue(h, out var p) ? p : null;
 
         public void EraseGens(string handle, ObjectId keep = default)
         {
@@ -171,83 +209,36 @@ namespace OFluid
             public double LatOffset; // lateral offset between run centrelines (du)
         }
 
-        static bool IsRiser(VEvt e) => e == VEvt.Up || e == VEvt.Down || e == VEvt.Both;
-
-        /// <summary>Same-family, same-system run whose straight interior body passes through pt.</summary>
+        /// <summary>Same-family (or duct-to-duct), same-system, level-compatible run whose straight interior body passes through pt.</summary>
         internal static PathInfo HostAt(Batch b, PathInfo self, Point2d pt, out int seg, out double s, out double along)
         {
             seg = -1; s = 0; along = 0;
-            if (self?.D == null) return null;
-            double tol = TolMm * b.Scale;
-            PathInfo best = null;
-            foreach (var q in b.Paths)
-            {
-                if (q == self || q.N < 2 || q.D == null || q.Data.IsFlex || !q.Near(pt, tol)) continue;
-                if (q.D.Fam.Id != self.D.Fam.Id || !string.Equals(q.Data.System, self.Data.System, StringComparison.OrdinalIgnoreCase)) continue;
-                if (q.PortPt(0).GetDistanceTo(pt) <= tol || q.PortPt(1).GetDistanceTo(pt) <= tol) continue;
-                if (q.Project(pt, out int k, out double t, out double a) > tol) continue;
-                if (t <= tol || t >= q.Pts[k].GetDistanceTo(q.Pts[k + 1]) - tol) continue;
-                if (q.Data.Tees.Any(v => Math.Abs(v.Dist * b.Scale - a) <= tol * 2)) continue;
-                if (best != null && !OwnsJunction(q, best)) continue;
-                best = q; seg = k; s = t; along = a;
-            }
-            return best;
+            if (self == null || b?.Graph == null) return null;
+            if (!b.Graph.ById.TryGetValue(self.H.ToString(), out var gr)) return null;
+            var host = b.Graph.HostAt(gr, new Pt2(pt.X * b.MmPerUnit, pt.Y * b.MmPerUnit), out seg, out double sMm, out double aMm);
+            if (host == null) return null;
+            s = sMm * b.Scale;
+            along = aMm * b.Scale;
+            return b.FindByHandle(host.Id);
         }
 
         static Conn PortConn(Batch b, PathInfo p, int port)
         {
-            double tol = TolMm * b.Scale;
-            var pt = p.PortPt(port);
-            // 1. exact inline port match (unless this junction lands on a matching host run's body -> Cross / paired branch)
-            Conn inline = null;
-            bool level = p.PortEvt(port) == VEvt.None;
-            foreach (var q in b.Paths)
+            if (b?.Graph == null || p == null) return null;
+            var gc = b.Graph.GetConn(p.H.ToString(), port);
+            if (gc == null || gc.Other == null) return null;
+            var other = b.FindByHandle(gc.Other.Id);
+            if (other == null) return null;
+            return new Conn
             {
-                if (q == p || q.N < 2 || !q.Near(pt, tol)) continue;
-                for (int j = 0; j < 2; j++)
-                {
-                    if (q.PortPt(j).GetDistanceTo(pt) > tol) continue;
-                    var hit = new Conn { Other = q, Inline = true, OtherPort = j, LatOffset = 0 };
-                    if (level && IsRiser(q.PortEvt(j))) return hit;
-                    inline ??= hit;
-                }
-            }
-            if (inline != null)
-            {
-                int hk = -1; double hs = 0, ha = 0;
-                var host = level ? HostAt(b, p, pt, out hk, out hs, out ha) : null;
-                return host == null ? inline : new Conn { Other = host, Inline = false, Seg = hk, S = hs, Along = ha };
-            }
-            // 2. flush-edge inline duct transition (lateral offset = ±|w1-w2|/2)
-            if (p.D != null && p.D.Fam.IsDuct)
-            {
-                foreach (var q in b.Paths)
-                {
-                    if (q == p || q.N < 2 || q.D == null || q.D.Fam.Id != p.D.Fam.Id) continue;
-                    double expectLat = Math.Abs(p.D.W - q.D.W) * 0.5 * b.Scale;
-                    if (expectLat < tol) continue;
-                    if (!q.Near(pt, expectLat + tol * 3)) continue;
-                    for (int j = 0; j < 2; j++)
-                    {
-                        var delta = pt - q.PortPt(j);
-                        var qDir = q.PortOut(j);
-                        var pDir = p.PortOut(port);
-                        if (Math.Abs(qDir.DotProduct(pDir)) < 0.99) continue; // not collinear
-                        double alongD = Math.Abs(delta.DotProduct(qDir));
-                        double latD = delta.DotProduct(qDir.GetPerpendicularVector());
-                        if (alongD <= tol * 2 && Math.Abs(Math.Abs(latD) - expectLat) <= tol * 4)
-                            return new Conn { Other = q, Inline = true, OtherPort = j, LatOffset = latD };
-                    }
-                }
-            }
-            // 3. landing on another run's body = tee / cross / take-off
-            foreach (var q in b.Paths)
-            {
-                if (q == p || q.N < 2 || !q.Near(pt, tol)) continue;
-                if (q.Project(pt, out int seg, out double s, out double along) <= tol)
-                    return new Conn { Other = q, Inline = false, Seg = seg, S = s, Along = along };
-            }
-            return null;
+                Other = other,
+                Inline = gc.IsInline,
+                OtherPort = gc.OtherPort,
+                Seg = gc.Seg,
+                S = gc.SMm * b.Scale,
+                Along = gc.AlongMm * b.Scale,
+                LatOffset = gc.LatOffsetInSelfOutFrameMm * b.Scale,
+            };
         }
 
         static bool OwnsJunction(PathInfo p, PathInfo q)
@@ -433,10 +424,20 @@ namespace OFluid
                 Put(pl, "CL", clLayer);
             }
 
+            // Populate related from graph adjacency (covers multi-end nodes & flex ducts)
+            if (b.Graph != null)
+            {
+                foreach (var nid in b.Graph.GetNeighbors(hs))
+                {
+                    var np = b.FindByHandle(nid);
+                    if (np != null) related.Add(np.Id);
+                }
+            }
+
             // ---- flexible duct special renderer
             if (p.Data.IsFlex)
             {
-                DrawFlexDuct(p, D, S, clScale, Put, CenterLine);
+                DrawFlexDuct(b, p, D, S, tol, related, Put, CenterLine);
                 EmitTag(b, p, sys, ref tagId, mine, cache, space, hs, DropTag,
                     p.Pts[0], p.Pts[n - 1], (p.Pts[n - 1] - p.Pts[0]).GetNormal(), p.Length, S, Put);
                 return related;
@@ -457,7 +458,7 @@ namespace OFluid
                 if (Math.Abs(defl) < 0.5) { straightAt[i] = true; continue; }
                 if (Math.Abs(defl) > 179) { b.Messages.Add($"OFluid: run {p.H} doubles back on itself at vertex {i}."); continue; }
                 double dd = Math.Round(defl, 1);
-                bool miterThis = useMiter && Math.Abs(Math.Abs(dd) - 90) <= 5;
+                bool miterThis = useMiter && Math.Abs(Math.Abs(dd) - 90) <= 1.5;
                 var g = FittingGeo.ElbowGeom(D, dd, miterThis);
                 ce[i] = g.ce * S;
                 arcT[i] = miterThis ? 0 : (g.ce - g.hub) * S;
@@ -516,7 +517,7 @@ namespace OFluid
                     }
                     continue;
                 }
-                if (c == null || c.Other.D == null || c.Other.D.Fam.Id != D.Fam.Id) continue;
+                if (c == null || c.Other.D == null || (c.Other.D.Fam.Id != D.Fam.Id && !(D.Fam.IsDuct && c.Other.D.Fam.IsDuct && !c.Inline))) continue;
                 var q = c.Other;
                 if (c.Inline)
                 {
@@ -547,10 +548,36 @@ namespace OFluid
                     double defl = Math.Round(Signed(tIn, tOut), 1);
                     bool bend = !(Math.Abs(defl) < 0.5 || Math.Abs(defl) > 179);
                     double elbowCEMm = 0, tMm = 0;
-                    bool miterJ = ownerRun.D.Fam.IsRect && ownerRun.Data.MiteredElbow && Math.Abs(Math.Abs(defl) - 90) <= 5;
+                    bool miterJ = ownerRun.D.Fam.IsRect && ownerRun.Data.MiteredElbow && Math.Abs(Math.Abs(defl) - 90) <= 1.5;
                     if (bend) { var g = FittingGeo.ElbowGeom(ownerRun.D, defl, miterJ); elbowCEMm = g.ce; tMm = miterJ ? 0 : (g.ce - g.hub); }
+
+                    // 3-end pipe node: trim non-owner collinear main (and offset its reducer) clear of the hosted tee body
+                    double nodeTeeCeMm = 0;
+                    if (!owner && !D.Fam.IsDuct && b.Graph != null)
+                    {
+                        string qh = q.H.ToString();
+                        bool qWye90 = Settings.Current.DrainageWye90 && Systems.Get(q.Data.System).Discipline == "Drainage";
+                        foreach (var br in b.Paths)
+                        {
+                            if (br == p || br == q || br.N < 2 || br.D == null) continue;
+                            for (int bp = 0; bp < 2; bp++)
+                            {
+                                var bgc = b.Graph.GetConn(br.H.ToString(), bp);
+                                if (bgc == null || bgc.Kind != ConnKind.BodyBranch || !string.Equals(bgc.Other?.Id, qh, StringComparison.OrdinalIgnoreCase)) continue;
+                                if (br.PortPt(bp).GetDistanceTo(pt) > tol) continue;
+                                var qRunDir = -q.PortOut(c.OtherPort);
+                                double bAng = BranchAngle(ref qRunDir, br.PortOut(bp));
+                                var brD = br.D.Fam.Id == q.D.Fam.Id ? br.D : q.D;
+                                double ceR = qWye90 && Math.Abs(Math.Abs(bAng) - 90) <= 5
+                                    ? FittingGeo.DrainageWye90Sizing(q.D, brD).ceRun
+                                    : FittingGeo.TeeSizing(q.D, brD, bAng).CERun;
+                                if (ceR > nodeTeeCeMm) nodeTeeCeMm = ceR;
+                            }
+                        }
+                    }
+
                     clTrim[port] = tMm * S;
-                    if (!bend && q.D.Key == D.Key) { seamless[port] = true; continue; }
+                    if (!bend && q.D.Key == D.Key && nodeTeeCeMm <= 0) { seamless[port] = true; continue; }
                     if (owner)
                     {
                         trim[port] = elbowCEMm * S;
@@ -572,13 +599,17 @@ namespace OFluid
                             var big = q.D; var small = D;
                             redMm = Catalog.ReducerLength(big, small);
                             string rAlign = p.Data.Align;
-                            if (q.D.Fam.IsDuct && Math.Abs(c.LatOffset) > tol)
-                                rAlign = c.LatOffset > 0 ? "L" : "R";
+                            if (q.D.Fam.IsDuct)
+                            {
+                                // Always compute flush side in small run's OWN outgoing frame, accounting for big.W < small.W when larger-area duct is narrower
+                                double latInOut = (pt - q.PortPt(c.OtherPort)).DotProduct(outDir.GetPerpendicularVector());
+                                rAlign = Math.Abs(latInOut) <= tol ? "C" : ((latInOut > 0) == (big.W >= small.W) ? "L" : "R");
+                            }
                             double rl = redMm;
-                            var insPt = q.PortPt(c.OtherPort) + outDir * (elbowCEMm * S);
-                            Insert($"R{small.Key}_{rAlign}", big, () => FittingGeo.Reducer(big, small, rl, rAlign), insPt, Ang(outDir), "REDUCER");
+                            var insPt = q.PortPt(c.OtherPort) + outDir * ((elbowCEMm + nodeTeeCeMm) * S);
+                            Insert($"R{small.Key}_{rAlign}", big, () => FittingGeo.Reducer(big, small, rl, rAlign), insPt, Ang(outDir), $"REDUCER:{big.Label}->{small.Label}");
                         }
-                        trim[port] = (elbowCEMm + redMm) * S;
+                        trim[port] = (elbowCEMm + nodeTeeCeMm + redMm) * S;
                     }
                 }
                 else
@@ -589,6 +620,12 @@ namespace OFluid
                         continue;
                     }
                     var runDir = (q.Pts[c.Seg + 1] - q.Pts[c.Seg]).GetNormal();
+                    double rawAbs = Math.Abs(Signed(runDir, outDir));
+                    if (rawAbs < 10.0 || rawAbs > 170.0)
+                    {
+                        b.Messages.Add($"OFluid: branch {p.H} meets run {q.H} at shallow angle ({rawAbs:0.0} deg) - untrimmed.");
+                        continue;
+                    }
                     double ang = BranchAngle(ref runDir, outDir);
                     bool useWye90 = Settings.Current.DrainageWye90 && Systems.Get(q.Data.System).Discipline == "Drainage" && !q.D.Fam.IsDuct && Math.Abs(Math.Abs(ang) - 90) <= 5;
                     trim[port] = (useWye90 ? FittingGeo.DrainageWye90Sizing(q.D, D).ceBranch : FittingGeo.TeeSizing(q.D, D, ang).CEBranch) * S;
@@ -597,23 +634,32 @@ namespace OFluid
 
             // ---- cut-outs along the run: hosted branches (tee / cross / wye / takeoff), vertical tees, valves
             var cuts = new List<(int seg, double a, double b)>();
-            var branchHits = new List<(int seg, double s, double along, PathInfo br, double ang)>();
-            foreach (var r in b.Paths)
+            var branchHits = new List<(int seg, double s, double along, PathInfo br, double ang, int brPort)>();
+            if (b.Graph != null)
             {
-                if (r == p || r.N < 2) continue;
-                for (int port = 0; port < 2; port++)
+                foreach (var r in b.Paths)
                 {
-                    var pt = r.PortPt(port);
-                    if (!p.Near(pt, tol) || r.PortEvt(port) != VEvt.None) continue;
-                    if (p.PortPt(0).GetDistanceTo(pt) <= tol || p.PortPt(1).GetDistanceTo(pt) <= tol) continue;
-                    if (p.Project(pt, out int seg, out double s, out double along) > tol) continue;
-                    related.Add(r.Id);
-                    var rc = PortConn(b, r, port);
-                    if (rc == null || rc.Inline || rc.Other != p) continue;
-                    if (p.Data.Tees.Any(t => Math.Abs(t.Dist * S - along) <= tol * 2)) continue;
-                    var runDir = dirs[seg];
-                    double ang = BranchAngle(ref runDir, r.PortOut(port));
-                    branchHits.Add((seg, s, along, r, ang));
+                    if (r == p || r.N < 2) continue;
+                    for (int port = 0; port < 2; port++)
+                    {
+                        var gc = b.Graph.GetConn(r.H.ToString(), port);
+                        if (gc == null || gc.Kind != ConnKind.BodyBranch || !string.Equals(gc.Other?.Id, hs, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (r.PortEvt(port) != VEvt.None) continue;
+                        double along = gc.AlongMm * S;
+                        if (p.Data.Tees.Any(t => Math.Abs(t.Dist * S - along) <= tol * 2)) continue;
+                        int seg = Math.Max(0, Math.Min(dirs.Count - 1, gc.Seg));
+                        double s = gc.SMm * S;
+                        related.Add(r.Id);
+                        var runDir = dirs[seg];
+                        double rawAbs = Math.Abs(Signed(runDir, r.PortOut(port)));
+                        if (rawAbs < 10.0 || rawAbs > 170.0)
+                        {
+                            b.Messages.Add($"OFluid: branch {r.H} meets run {p.H} at shallow angle ({rawAbs:0.0} deg) - take-off skipped.");
+                            continue;
+                        }
+                        double ang = BranchAngle(ref runDir, r.PortOut(port));
+                        branchHits.Add((seg, s, along, r, ang, port));
+                    }
                 }
             }
 
@@ -646,15 +692,15 @@ namespace OFluid
                     var dL = brL.D != null && brL.D.Fam.Id == D.Fam.Id ? brL.D : D;
                     var dR = brR.D != null && brR.D.Fam.Id == D.Fam.Id ? brR.D : D;
                     double ceR = Math.Max(FittingGeo.TeeSizing(D, dL, 90).CERun, FittingGeo.TeeSizing(D, dR, -90).CERun) * S;
-                    Insert($"X_{dL.Key}_{dR.Key}", D, () => FittingGeo.Cross(D, dL, dR), p.Pts[h1.seg] + dirs[h1.seg] * h1.s, Ang(dirs[h1.seg]), "CROSS");
+                    Insert($"X_{dL.Key}_{dR.Key}", D, () => FittingGeo.Cross(D, dL, dR), p.Pts[h1.seg] + dirs[h1.seg] * h1.s, Ang(dirs[h1.seg]), $"CROSS:{D.Label}->{dL.Label}/{dR.Label}");
                     cuts.Add((h1.seg, h1.s - ceR, h1.s + ceR));
                 }
                 else
                 {
                     usedHits.Add(i);
                     var runDir = dirs[h1.seg];
-                    double ang = BranchAngle(ref runDir, h1.br.PortOut(h1.br.PortPt(0).GetDistanceTo(p.Pts[h1.seg] + dirs[h1.seg] * h1.s) <= tol ? 0 : 1));
-                    var brD = h1.br.D != null && h1.br.D.Fam.Id == D.Fam.Id ? h1.br.D : D;
+                    double ang = BranchAngle(ref runDir, h1.br.PortOut(h1.brPort));
+                    var brD = h1.br.D != null && (h1.br.D.Fam.Id == D.Fam.Id || (D.Fam.IsDuct && h1.br.D.Fam.IsDuct)) ? h1.br.D : D;
                     bool useWye90 = Settings.Current.DrainageWye90 && sys.Discipline == "Drainage" && !D.Fam.IsDuct && Math.Abs(Math.Abs(ang) - 90) <= 5;
                     if (useWye90)
                     {
@@ -662,15 +708,18 @@ namespace OFluid
                         bool flp = p.Data.FlipFlow;
                         Insert($"WY90_{brD.Key}_{(ang > 0 ? "L" : "R")}{(flp ? "F" : "")}", D,
                             () => FittingGeo.DrainageWye90(D, brD, Math.Sign(ang), flp),
-                            p.Pts[h1.seg] + dirs[h1.seg] * h1.s, Ang(runDir), "Y-BRANCH");
+                            p.Pts[h1.seg] + dirs[h1.seg] * h1.s, Ang(runDir), $"Y-BRANCH:{D.Label}->{brD.Label}");
                         cuts.Add((h1.seg, h1.s - wsz.ceRun * S, h1.s + wsz.ceRun * S));
                     }
                     else
                     {
                         var ts = FittingGeo.TeeSizing(D, brD, ang);
-                        bool flp = D.Fam.IsDuct && p.Data.FlipFlow;
+                        bool flp = D.Fam.IsDuct && p.Data.FlipFlow && Math.Abs(Math.Abs(ang) - 90) <= 5;
+                        string role = D.Fam.IsDuct
+                            ? $"TAKEOFF:{D.Label}->{brD.Fam.TagPrefix}{brD.Label}"
+                            : $"{(Math.Abs(ang) == 45 ? "Y-BRANCH" : "TEE")}:{D.Label}->{brD.Label}";
                         Insert(FittingGeo.TeeKind(brD, ang, flp), D, () => FittingGeo.Tee(D, brD, ang, flp),
-                            p.Pts[h1.seg] + dirs[h1.seg] * h1.s, Ang(runDir), D.Fam.IsDuct ? "TAKEOFF" : Math.Abs(ang) == 45 ? "Y-BRANCH" : "TEE");
+                            p.Pts[h1.seg] + dirs[h1.seg] * h1.s, Ang(runDir), role);
                         if (!D.Fam.IsDuct) cuts.Add((h1.seg, h1.s - ts.CERun * S, h1.s + ts.CERun * S));
                     }
                 }
@@ -830,8 +879,37 @@ namespace OFluid
             return related;
         }
 
-        static void DrawFlexDuct(PathInfo p, Dims D, double S, double clScale, Action<Entity, string, string> put, Action<(Point2d, double)[]> centerLine)
+        static void DrawFlexDuct(Batch b, PathInfo p, Dims D, double S, double tol, HashSet<ObjectId> related, Action<Entity, string, string> put, Action<(Point2d, double)[]> centerLine)
         {
+            var drawPts = new List<Point2d>(p.Pts);
+            for (int port = 0; port < 2; port++)
+            {
+                var c = PortConn(b, p, port);
+                if (c == null) continue;
+                related.Add(c.Other.Id);
+                if (!c.Inline && c.Other.D != null && c.Other.D.Fam.IsDuct && D.Fam.IsDuct)
+                {
+                    var runDir = (c.Other.Pts[c.Seg + 1] - c.Other.Pts[c.Seg]).GetNormal();
+                    double rawAbs = Math.Abs(Signed(runDir, p.PortOut(port)));
+                    if (rawAbs < 10.0 || rawAbs > 170.0) continue;
+                    double ang = BranchAngle(ref runDir, p.PortOut(port));
+                    double trimDu = FittingGeo.TeeSizing(c.Other.D, D, ang).CEBranch * S;
+                    if (port == 0 && drawPts.Count >= 2)
+                    {
+                        double segLen = drawPts[0].GetDistanceTo(drawPts[1]);
+                        if (segLen > tol)
+                            drawPts[0] = drawPts[0] + (drawPts[1] - drawPts[0]).GetNormal() * Math.Min(trimDu, Math.Max(0, segLen - tol));
+                    }
+                    else if (port == 1 && drawPts.Count >= 2)
+                    {
+                        int last = drawPts.Count - 1;
+                        double segLen = drawPts[last - 1].GetDistanceTo(drawPts[last]);
+                        if (segLen > tol)
+                            drawPts[last] = drawPts[last] + (drawPts[last - 1] - drawPts[last]).GetNormal() * Math.Min(trimDu, Math.Max(0, segLen - tol));
+                    }
+                }
+            }
+
             double hw = D.W * 0.5 * S;
             double pitch = Math.Max(15.0, D.W * 0.18) * S;
             double amp = Math.Max(4.0, D.W * 0.08) * S;
@@ -840,12 +918,12 @@ namespace OFluid
             var clPts = new List<(Point2d, double)>();
             int li = 0, ri = 0;
 
-            for (int k = 0; k < p.N - 1; k++)
+            for (int k = 0; k < drawPts.Count - 1; k++)
             {
-                var a = p.Pts[k]; var b = p.Pts[k + 1];
-                double len = a.GetDistanceTo(b);
+                var a = drawPts[k]; var bPt = drawPts[k + 1];
+                double len = a.GetDistanceTo(bPt);
                 if (len < 1e-6) continue;
-                var dir = (b - a).GetNormal();
+                var dir = (bPt - a).GetNormal();
                 var nrm = dir.GetPerpendicularVector();
                 int steps = Math.Max(4, (int)Math.Ceiling(len / pitch));
                 for (int i = 0; i <= steps; i++)
@@ -958,13 +1036,12 @@ namespace OFluid
             string size = d.Fam.IsRect ? d.Label : d.Fam.TagPrefix + d.Label;
             string joint = d.Joint == "GRV" ? " GRV" : d.Joint == "THR" ? " THR" : d.Joint == "BUTT" ? " BUTT" : "";
             string s = $"{size}{joint} {p.Data.System}";
-            if (p.Data.InsulationMm > 0) s += $" INS{p.Data.InsulationMm:0}";
-            if (Math.Abs(p.Data.Slope) > 1e-6) s += $" S={p.Data.Slope:0.##}%";
-            if (p.Data.Elevation.HasValue)
+            if (Settings.Current.TagShowInsulation && p.Data.InsulationMm > 0) s += $" INS{p.Data.InsulationMm:0}";
+            if (Settings.Current.TagShowSlope && Math.Abs(p.Data.Slope) > 1e-6) s += $" S={p.Data.Slope:0.##}%";
+            if (Settings.Current.TagShowElevation && p.Data.Elevation.HasValue)
             {
-                string r = string.IsNullOrWhiteSpace(p.Data.ElevRef) ? "BOD" : p.Data.ElevRef.ToUpperInvariant();
-                string sign = p.Data.Elevation.Value >= 0 ? "+" : "";
-                s += $" {r} {sign}{p.Data.Elevation.Value:0.00}";
+                string r = LevelModel.NormalizeRef(p.Data.ElevRef, d.Fam.IsDuct);
+                s += $" {r} {LevelModel.FormatElev(p.Data.Elevation.Value, r)}";
             }
             if (!string.IsNullOrWhiteSpace(p.Data.Suffix)) s += " " + p.Data.Suffix.Trim();
             return s;

@@ -71,6 +71,7 @@ namespace OFluid
                 Btn("Match", "OFMATCH", "Match run properties", "match")));
 
             tab.Panels.Add(Panel("Route",
+                Btn("Join", "OFJOIN", "Join two open ends (elbow or bridge)", "join"),
                 Btn("Offset", "OFOFFSET", "45/90 deg plan offset or vertical jump", "offset"),
                 Btn("Crossing", "OFBREAK", "Break lower crossing run as hidden", "crossing"),
                 Btn("Split", "OFSPLIT", "Split a run in two", "split"),
@@ -93,7 +94,9 @@ namespace OFluid
                 Btn("System", "OFSYSTEM", "Change system", "system"),
                 Btn("Elev / Ins", "OFELEV", "Set elevation, slope, and insulation", "elev"),
                 Btn("Tag", "OFTAG", "Tag on/off/suffix/MLeader", "tag"),
-                Btn("BOQ", "OFBOQ", "Export Bill of Quantities table or CSV", "boq"),
+                Btn("BOQ", "OFBOQ", "Export Bill of Quantities (Table / Excel .xlsx / CSV)", "boq"),
+                Btn("QA Check", "OFCHECK", "Check drawing for conflicts, near-misses, overlaps", "check"),
+                Btn("Grey Arch", "OFGREY", "Grey architecture layers (with restore)", "grey"),
                 Btn("Info", "OFINFO", "Show run data", "info"),
                 Btn("Rebuild", "OFREGEN", "Rebuild all runs", "rebuild")));
 

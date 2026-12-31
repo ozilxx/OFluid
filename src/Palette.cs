@@ -63,7 +63,10 @@ namespace OFluid
         readonly ContentControl _drawBar = new() { Margin = new Thickness(12, 12, 12, 0) };
         string _tab = "Draw";
         string _valveFilter = "";
+        string _docUnitMode = "Auto";
+        double _docPlotScale = 100;
         bool _suppress;
+        bool _subscribed;
 
         public PaletteView()
         {
@@ -113,8 +116,72 @@ namespace OFluid
             root.Children.Add(scroll);
             Content = root;
 
+            Loaded += (s, e) => Subscribe();
+            Unloaded += (s, e) => Unsubscribe();
+            Subscribe();
+            SyncDocConfig(AcApp.DocumentManager.MdiActiveDocument);
+        }
+
+        void Subscribe()
+        {
+            if (_subscribed) return;
+            _subscribed = true;
             Settings.Changed += OnSettingsChanged;
-            Unloaded += (s, e) => Settings.Changed -= OnSettingsChanged;
+            AcApp.DocumentManager.DocumentActivated += OnDocActivated;
+        }
+
+        void Unsubscribe()
+        {
+            if (!_subscribed) return;
+            _subscribed = false;
+            Settings.Changed -= OnSettingsChanged;
+            AcApp.DocumentManager.DocumentActivated -= OnDocActivated;
+        }
+
+        void SyncDocConfig(Autodesk.AutoCAD.ApplicationServices.Document doc)
+        {
+            string mode = "Auto";
+            double ps = Settings.Current.PlotScale > 0 ? Settings.Current.PlotScale : 100;
+            if (doc != null)
+            {
+                try
+                {
+                    using var tr = doc.Database.TransactionManager.StartOpenCloseTransaction();
+                    if (DrawingConfig.TryRead(doc.Database, tr, out string uMode, out double dPs))
+                    {
+                        if (!string.IsNullOrWhiteSpace(uMode)) mode = uMode;
+                        if (dPs > 0) ps = dPs;
+                    }
+                    tr.Commit();
+                }
+                catch { }
+            }
+            _docUnitMode = mode;
+            _docPlotScale = ps;
+        }
+
+        void OnDocActivated(object sender, Autodesk.AutoCAD.ApplicationServices.DocumentCollectionEventArgs e)
+        {
+            if (_suppress || e?.Document == null) return;
+            SyncDocConfig(e.Document);
+            OnSettingsChanged();
+        }
+
+        static void SaveDrawingUnitsIfOpen(string unitMode, double plotScale, bool regen = false)
+        {
+            var doc = AcApp.DocumentManager.MdiActiveDocument;
+            if (doc == null) return;
+            try
+            {
+                using (doc.LockDocument())
+                using (var tr = doc.Database.TransactionManager.StartTransaction())
+                {
+                    DrawingConfig.Save(doc.Database, tr, unitMode, plotScale);
+                    tr.Commit();
+                }
+                if (regen) Engine.RegenAll(doc);
+            }
+            catch { }
         }
 
         static Style BuildDarkScrollBarStyle()
@@ -341,7 +408,7 @@ namespace OFluid
             bar.Children.Add(ctaRow);
             bar.Children.Add(new TextBlock
             {
-                Text = $"{Systems.Get(s.System).Name}  ·  {fam0?.ShortName ?? s.FamilyId}  ·  1:{s.PlotScale:0}",
+                Text = $"{Systems.Get(s.System).Name}  ·  {fam0?.ShortName ?? s.FamilyId}  ·  1:{_docPlotScale:0}",
                 Foreground = OzilTheme.Muted, FontSize = 10.5, Margin = new Thickness(2, 6, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis,
             });
             _drawBar.Content = bar;
@@ -407,13 +474,23 @@ namespace OFluid
 
                 var dims = Catalog.Resolve(fam, s.SizeKey);
                 if (dims != null)
+                {
+                    string info;
+                    if (fam.IsDuct)
+                    {
+                        var (ga, thk, kgM2) = DuctGaugeCatalog.Lookup(dims);
+                        info = $"{dims.Label}  ·  {ga} ga ({thk:0.00} mm, {kgM2:0.00} kg/m²)  ·  elbow R {dims.R:0} mm";
+                    }
+                    else
+                    {
+                        info = $"OD {dims.W:0.#} mm  ·  elbow 90 deg {dims.E90:0.#} mm{(dims.Joint != "" ? "  ·  " + dims.Joint : "")}{(dims.Custom ? "  ·  custom" : "")}";
+                    }
                     _content.Children.Add(new TextBlock
                     {
-                        Text = fam.IsDuct
-                            ? $"{dims.Label}  ·  elbow R {dims.R:0} mm  ·  C-E {dims.E90:0} mm"
-                            : $"OD {dims.W:0.#} mm  ·  elbow 90 deg {dims.E90:0.#} mm{(dims.Joint != "" ? "  ·  " + dims.Joint : "")}{(dims.Custom ? "  ·  custom" : "")}",
+                        Text = info,
                         Foreground = OzilTheme.Muted, FontSize = 11, Margin = new Thickness(2, 2, 0, 0), TextWrapping = TextWrapping.Wrap,
                     });
+                }
             }
 
             _content.Children.Add(Section("Justification"));
@@ -443,6 +520,7 @@ namespace OFluid
             _content.Children.Add(Section("Routing & Conversion"));
             _content.Children.Add(Grid(2,
                 Tile("convert", "Convert lines", () => Run("OFCONVERT"), tip: "Convert Line / Polyline selections to OFluid runs"),
+                Tile("join", "Join runs", () => Run("OFJOIN"), tip: "Join two open run ends with elbow or bridge"),
                 Tile("parallel", "Parallel rack", () => Run("OFMULTI"), tip: "Draw N parallel runs with fixed spacing"),
                 Tile("offset", "Offset / jump", () => Run("OFOFFSET"), tip: "45 deg / 90 deg plan offset or vertical jump"),
                 Tile("crossing", "Crossing break", () => Run("OFBREAK"), tip: "Dash lower run under upper crossing"),
@@ -460,11 +538,13 @@ namespace OFluid
 
             _content.Children.Add(Section("Quantities & Drawing"));
             _content.Children.Add(Grid(2,
-                Tile("boq", "BOQ table/CSV", () => Run("OFBOQ"), tip: "Generate Bill of Quantities (m, m2, counts)"),
+                Tile("boq", "BOQ / Excel", () => Run("OFBOQ"), tip: "Generate Bill of Quantities (Table, .xlsx, CSV)"),
+                Tile("check", "QA check", () => Run("OFCHECK"), tip: "Check conflicts, near-misses, overlaps, open ends"),
+                Tile("grey", "Grey arch", () => Run("OFGREY"), tip: "Grey architecture layers with restore"),
                 Tile("units", "Units / scale", () => Run("OFUNITS"), tip: "Set drawing units and plot scale"),
                 Tile("info", "Run info", () => Run("OFINFO"), tip: "Inspect selected run data"),
                 Tile("rebuild", "Rebuild all", () => Run("OFREGEN"), tip: "Rebuild every pipe, duct, fitting, and tag"),
-                Tile("catalog", "Reload cats", () => Run("OFCATALOG"), tip: "Reload catalogues and refresh blocks")));
+                Tile("catalog", "Reload cats", () => Run("OFCATALOG"), tip: "Reload catalogues and refresh fitting blocks")));
         }
 
         void ValvesPage()
@@ -496,17 +576,33 @@ namespace OFluid
         {
             var s = Settings.Current;
             _content.Children.Add(Section("Drawing Units & Scale"));
+            void SetDocUnit(string mode)
+            {
+                if (string.Equals(_docUnitMode, mode, StringComparison.OrdinalIgnoreCase)) return;
+                Change(() =>
+                {
+                    _docUnitMode = mode;
+                    SaveDrawingUnitsIfOpen(_docUnitMode, _docPlotScale, regen: true);
+                });
+            }
             _content.Children.Add(Grid(4,
-                Chip("Auto", s.UnitMode == "Auto", () => Change(() => { s.UnitMode = "Auto"; Settings.Save(); })),
-                Chip("mm", s.UnitMode == "mm", () => Change(() => { s.UnitMode = "mm"; Settings.Save(); })),
-                Chip("cm", s.UnitMode == "cm", () => Change(() => { s.UnitMode = "cm"; Settings.Save(); })),
-                Chip("m", s.UnitMode == "m", () => Change(() => { s.UnitMode = "m"; Settings.Save(); }))));
+                Chip("Auto", string.Equals(_docUnitMode, "Auto", StringComparison.OrdinalIgnoreCase), () => SetDocUnit("Auto")),
+                Chip("mm", string.Equals(_docUnitMode, "mm", StringComparison.OrdinalIgnoreCase), () => SetDocUnit("mm")),
+                Chip("cm", string.Equals(_docUnitMode, "cm", StringComparison.OrdinalIgnoreCase), () => SetDocUnit("cm")),
+                Chip("m", string.Equals(_docUnitMode, "m", StringComparison.OrdinalIgnoreCase), () => SetDocUnit("m"))));
 
             _content.Children.Add(new TextBlock { Text = "Plot scale (1 : N)", Foreground = OzilTheme.Muted, FontSize = 11, Margin = new Thickness(2, 6, 0, 4) });
-            _content.Children.Add(Input(s.PlotScale.ToString("0", CultureInfo.InvariantCulture), v =>
+            _content.Children.Add(Input(_docPlotScale.ToString("0", CultureInfo.InvariantCulture), v =>
             {
-                if (double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out double ps) && ps > 0)
-                    Change(() => { s.PlotScale = ps; Settings.Save(); });
+                if (double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out double ps) && ps > 0
+                    && Math.Abs(ps - _docPlotScale) >= 1e-6)
+                    Change(() =>
+                    {
+                        _docPlotScale = ps;
+                        s.PlotScale = ps;
+                        SaveDrawingUnitsIfOpen(_docUnitMode, _docPlotScale, regen: true);
+                        Settings.Save();
+                    });
             }, "Plot scale denominator (e.g. 50, 100, 200)"));
 
             _content.Children.Add(new TextBlock { Text = "Wall clearance offset (mm)", Foreground = OzilTheme.Muted, FontSize = 11, Margin = new Thickness(2, 4, 0, 4) });
@@ -524,6 +620,7 @@ namespace OFluid
             _content.Children.Add(Section("Tags"));
             _content.Children.Add(Toggle("Auto-tag new runs", s.AutoTag, v => Change(() => { s.AutoTag = v; Settings.Save(); })));
             _content.Children.Add(Toggle("Use MLeader tags", s.UseMLeader, v => Change(() => { s.UseMLeader = v; Settings.Save(); })));
+            _content.Children.Add(Toggle("Show elevation in tags", s.TagShowElevation, v => Change(() => { s.TagShowElevation = v; Settings.Save(); })));
             _content.Children.Add(new TextBlock { Text = "Tag paper height (mm, 0 override = auto)", Foreground = OzilTheme.Muted, FontSize = 11, Margin = new Thickness(2, 4, 0, 4) });
             _content.Children.Add(Input(s.TagPaperHeightMm.ToString("0.##", CultureInfo.InvariantCulture), v =>
             {
@@ -542,7 +639,7 @@ namespace OFluid
                 if (doc != null) Commands.ApplyCenterlineVisibility(doc);
             })));
             _content.Children.Add(Toggle("Show insulation envelope", s.ShowInsulation, v => Change(() => { s.ShowInsulation = v; Settings.Save(); })));
-            _content.Children.Add(Toggle("Mitered duct elbows (vanes)", s.DuctMitered, v => Change(() => { s.DuctMitered = v; Settings.Save(); })));
+            _content.Children.Add(Toggle("Mitered duct elbows (new runs)", s.DuctMitered, v => Change(() => { s.DuctMitered = v; Settings.Save(); })));
             _content.Children.Add(Toggle("Drainage 45 deg wye + elbow", s.DrainageWye90, v => Change(() => { s.DrainageWye90 = v; Settings.Save(); })));
         }
     }

@@ -44,6 +44,10 @@ namespace OFluid
             ["boq"] = "M4,4 H20 V20 H4 Z M4,9 H20 M4,14 H20 M10,4 V20",
             ["elev"] = "M4,18 H20 M12,18 V5 M8,9 L12,5 L16,9",
             ["units"] = "M3,15 H21 M3,10 V15 M9,12 V15 M15,12 V15 M21,10 V15",
+            // v2.1 tool icons
+            ["join"] = "M3,7 H12 V21 M12,12 H21 M7,7 H12 V12",
+            ["check"] = "M12,3 A9,9 0 1 1 11.99,3 M8,12.5 L10.8,15.2 L16.2,9.2",
+            ["grey"] = "M4,4 H20 V20 H4 Z M4,12 L12,4 M4,20 L20,4 M12,20 L20,12",
             // Disciplines (approved Ozil naming)
             ["Water Supply"] = "M12,3 C12,3 5,11 5,15 A7,7 0 0 0 19,15 C19,11 12,3 12,3 Z",
             ["Drainage"] = "M5,3 V11 A5,5 0 0 0 10,16 H20 M16,12 L20,16 L16,20",

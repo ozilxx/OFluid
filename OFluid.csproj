@@ -14,7 +14,7 @@
     <LangVersion>latest</LangVersion>
     <AssemblyName>OFluid</AssemblyName>
     <RootNamespace>OFluid</RootNamespace>
-    <Version>2.0.0</Version>
+    <Version>2.1.0</Version>
     <PlatformTarget>x64</PlatformTarget>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <DebugType>none</DebugType>
@@ -30,6 +30,7 @@
 
   <ItemGroup Condition="'$(TargetFramework)' == 'net48'">
     <PackageReference Include="AutoCAD.NET" Version="23.1.0" ExcludeAssets="runtime" PrivateAssets="all" />
+    <Reference Include="System.IO.Compression" />
     <Reference Include="System.Xaml" />
     <Reference Include="WindowsBase" />
     <Reference Include="PresentationCore" />

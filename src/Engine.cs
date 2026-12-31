@@ -32,7 +32,13 @@ namespace OFluid
         {
             if (TryRead(db, tr, out string unitMode, out _))
                 return UnitScale.Parse(unitMode, DetectFromDb(db));
-            return UnitScale.Parse(Settings.Current.UnitMode, DetectFromDb(db));
+            return DetectFromDb(db);
+        }
+
+        public static void EnsureSaved(Database db, Transaction tr)
+        {
+            if (!TryRead(db, tr, out _, out _))
+                Save(db, tr, "Auto", Settings.Current.PlotScale > 0 ? Settings.Current.PlotScale : 100);
         }
 
         public static double GetPlotScale(Database db, Transaction tr)
@@ -83,6 +89,7 @@ namespace OFluid
         public bool Ready;
         public readonly HashSet<ObjectId> Paths = new();
         public readonly Dictionary<string, List<ObjectId>> Gens = new(StringComparer.OrdinalIgnoreCase);
+        public readonly Dictionary<ObjectId, HashSet<ObjectId>> GraphAdj = new();
 
         public void AddGen(string owner, ObjectId id)
         {
@@ -96,6 +103,7 @@ namespace OFluid
             Ready = false;
             Paths.Clear();
             Gens.Clear();
+            GraphAdj.Clear();
         }
     }
 
@@ -239,6 +247,70 @@ namespace OFluid
                 if (db.TryGetObjectId(new Handle(Convert.ToInt64(kv.Key, 16)), out var rid))
                     Generator.GensOf[rid] = new List<ObjectId>(kv.Value);
             }
+            // Build read-only connection graph on cache load / drawing reopen so the first edit rebuilds neighbours immediately.
+            try
+            {
+                double mmPerUnit = UnitScale.MmPerUnit(DrawingConfig.GetUnit(db, tr));
+                var byHandle = new Dictionary<string, ObjectId>(StringComparer.OrdinalIgnoreCase);
+                var gRuns = new List<GraphRun>();
+                foreach (var id in cache.Paths)
+                {
+                    if (id.IsNull || id.IsErased) continue;
+                    if (tr.GetObject(id, OpenMode.ForRead) is not Polyline pl || pl.NumberOfVertices < 2) continue;
+                    var data = RunData.Read(pl);
+                    if (data == null) continue;
+                    var dims = Catalog.Resolve(Catalog.Get(data.FamilyId), data.SizeKey);
+                    var pts = new List<Pt2>(pl.NumberOfVertices);
+                    for (int i = 0; i < pl.NumberOfVertices; i++)
+                    {
+                        var v = pl.GetPoint2dAt(i);
+                        var p2 = new Pt2(v.X * mmPerUnit, v.Y * mmPerUnit);
+                        if (pts.Count == 0 || pts[pts.Count - 1].DistTo(p2) > 1e-3) pts.Add(p2);
+                    }
+                    if (pts.Count < 2) continue;
+                    bool isDuct = dims?.Fam.IsDuct ?? false;
+                    double? centerMm = data.Elevation.HasValue && dims != null
+                        ? LevelModel.ToCenterMm(data.Elevation.Value, LevelModel.NormalizeRef(data.ElevRef, isDuct), dims.H, dims.WallMm)
+                        : null;
+                    string hs = pl.Handle.ToString();
+                    byHandle[hs] = id;
+                    if (!LastPtsMm.ContainsKey(id)) LastPtsMm[id] = pts;
+                    gRuns.Add(new GraphRun
+                    {
+                        Id = hs,
+                        HandleVal = (ulong)pl.Handle.Value,
+                        FamilyId = data.FamilyId ?? "",
+                        IsDuct = isDuct,
+                        IsRect = dims?.Fam.IsRect ?? false,
+                        SizeKey = data.SizeKey ?? "",
+                        WidthMm = dims?.W ?? 0,
+                        HeightMm = dims?.H ?? 0,
+                        System = data.System ?? "",
+                        Discipline = Systems.Get(data.System).Discipline,
+                        CenterElevMm = centerMm,
+                        IsFlex = data.IsFlex,
+                        StartEvt = data.StartEvt,
+                        EndEvt = data.EndEvt,
+                        PtsMm = pts,
+                        VertTeeDistsMm = data.Tees.Select(t => t.Dist).ToList(),
+                    });
+                }
+                if (gRuns.Count > 0)
+                {
+                    var graph = RunGraph.Build(gRuns, Generator.TolMm);
+                    foreach (var kv in graph.Adjacency)
+                    {
+                        if (!byHandle.TryGetValue(kv.Key, out var srcId)) continue;
+                        var set = new HashSet<ObjectId>();
+                        foreach (var nh in kv.Value)
+                            if (byHandle.TryGetValue(nh, out var nid)) set.Add(nid);
+                        cache.GraphAdj[srcId] = set;
+                        if (!Related.TryGetValue(srcId, out var existing)) Related[srcId] = new HashSet<ObjectId>(set);
+                        else foreach (var nid in set) existing.Add(nid);
+                    }
+                }
+            }
+            catch (Exception ex) { Log.Write("cache graph: " + ex.Message); }
             return cache;
         }
 
@@ -253,6 +325,19 @@ namespace OFluid
         public static void RecordLastPts(ObjectId id, List<Pt2> ptsMm)
         {
             if (!id.IsNull && ptsMm != null) LastPtsMm[id] = ptsMm;
+        }
+
+        public static void ForgetLastPts(ObjectId id)
+        {
+            if (!id.IsNull) LastPtsMm.Remove(id);
+        }
+
+        public static void Suppress(Action act)
+        {
+            bool prev = _busy;
+            _busy = true;
+            try { act(); }
+            finally { _busy = prev; }
         }
 
         static bool IsUndoingObj(DBObject o)
@@ -415,7 +500,9 @@ namespace OFluid
                 {
                     case "TAG": d.Tag = false; break;
                     case "ELBOW-UP": case "ELBOW-DOWN": case "RISER": case "CAP":
-                        if (arg == "0") d.StartEvt = VEvt.None; else d.EndEvt = VEvt.None; break;
+                        if (arg == "0") { d.StartEvt = VEvt.None; d.StartRiseM = 0; }
+                        else { d.EndEvt = VEvt.None; d.EndRiseM = 0; }
+                        break;
                     case "TEE-UP": case "TEE-DOWN":
                         d.Tees.RemoveAll(t => Math.Abs(t.Dist - v) < 0.8); break;
                     case "VALVE":
@@ -503,11 +590,19 @@ namespace OFluid
                         var id = queue.Dequeue();
                         var p = b.Find(id);
                         if (p == null) { Related.Remove(id); LastPtsMm.Remove(id); continue; }
-                        ReprojectRunEvents(tr, p, mmPerUnit);
-                        var rel = Generator.Regen(b, p);
-                        Related[id] = rel;
-                        LastPtsMm[id] = p.Pts.Select(pt => new Pt2(pt.X * mmPerUnit, pt.Y * mmPerUnit)).ToList();
-                        foreach (var r in rel) if (seen.Add(r)) queue.Enqueue(r);
+                        try
+                        {
+                            ReprojectRunEvents(tr, p, mmPerUnit);
+                            var rel = Generator.Regen(b, p);
+                            Related[id] = rel;
+                            LastPtsMm[id] = p.Pts.Select(pt => new Pt2(pt.X * mmPerUnit, pt.Y * mmPerUnit)).ToList();
+                            foreach (var r in rel) if (seen.Add(r)) queue.Enqueue(r);
+                        }
+                        catch (Exception runEx)
+                        {
+                            messages.Add($"OFluid: run {p.H} failed to rebuild - {runEx.Message}");
+                            Log.Write($"regen {p.H}: " + runEx);
+                        }
                     }
                     messages.AddRange(b.Messages.Distinct());
                     tr.Commit();

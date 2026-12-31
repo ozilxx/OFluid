@@ -137,6 +137,9 @@ namespace OFluid
         public double InsulationMm { get; set; } = 0;
         public bool DuctMitered { get; set; } = false;
         public bool DrainageWye90 { get; set; } = true;
+        public bool TagShowElevation { get; set; } = true;
+        public bool TagShowSlope { get; set; } = true;
+        public bool TagShowInsulation { get; set; } = true;
 
         public static Settings Current { get; private set; } = new Settings();
         static string FilePath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OFluid", "settings.json");
@@ -165,7 +168,7 @@ namespace OFluid
             if (ColorTone != "Paper" && ColorTone != "Screen") ColorTone = "Screen";
             if (Justification != "L" && Justification != "R" && Justification != "C") Justification = "C";
             if (string.IsNullOrWhiteSpace(UnitMode)) UnitMode = "Auto";
-            if (string.IsNullOrWhiteSpace(ElevRef)) ElevRef = "BOD";
+            ElevRef = LevelModel.NormalizeRef(ElevRef, isDuct: true);
         }
 
         public static void Save()

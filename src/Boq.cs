@@ -13,13 +13,28 @@ namespace OFluid
         public string Category { get; set; } = "";   // Pipe | Duct | Flex | Insulation | Fitting | Valve
         public string Description { get; set; } = "";
         public string Size { get; set; } = "";
-        public string Unit { get; set; } = "nos";     // m | m2 | nos
+        public string Unit { get; set; } = "nos";     // m | m2 | kg | nos
         public double Quantity { get; set; }
+    }
+
+    public sealed class DuctGaugeRow
+    {
+        public string System { get; set; } = "";
+        public int Gauge { get; set; }
+        public double ThicknessMm { get; set; }
+        public double KgPerM2 { get; set; }
+        public double AreaM2 { get; set; }
+        public double WasteFactor { get; set; } = 1.0;
+        public double WeightKg => AreaM2 * WasteFactor * KgPerM2;
     }
 
     public sealed class BoqReport
     {
+        public const string MeasurementNote =
+            "Measurement rule: centerline length (incl. fittings & recorded riser heights); duct sheet area = perimeter x centerline length (no separate fitting area added); editable project gauge schedule (not an automated SMACNA compliance certification).";
+
         public List<BoqItem> Items { get; set; } = new();
+        public List<DuctGaugeRow> DuctGauges { get; set; } = new();
 
         public void Add(string discipline, string system, string category, string desc, string size, string unit, double qty)
         {
@@ -41,6 +56,26 @@ namespace OFluid
                 Size = size ?? "",
                 Unit = unit ?? "nos",
                 Quantity = qty,
+            });
+        }
+
+        public void AddDuctGauge(string system, int gauge, double thicknessMm, double kgPerM2, double areaM2, double wasteFactor = 1.0)
+        {
+            if (areaM2 <= 0 || gauge <= 0) return;
+            double wf = wasteFactor > 0 ? wasteFactor : 1.0;
+            var hit = DuctGauges.FirstOrDefault(g =>
+                string.Equals(g.System, system, StringComparison.OrdinalIgnoreCase) &&
+                g.Gauge == gauge &&
+                Math.Abs(g.ThicknessMm - thicknessMm) < 1e-4);
+            if (hit != null) { hit.AreaM2 += areaM2; hit.WasteFactor = wf; }
+            else DuctGauges.Add(new DuctGaugeRow
+            {
+                System = system ?? "",
+                Gauge = gauge,
+                ThicknessMm = thicknessMm,
+                KgPerM2 = kgPerM2,
+                AreaM2 = areaM2,
+                WasteFactor = wf,
             });
         }
 
@@ -69,6 +104,78 @@ namespace OFluid
             return sb.ToString();
         }
 
+        public List<XlsxSheet> ToXlsxSheets()
+        {
+            var sorted = Sorted();
+            double pipeM = sorted.Where(i => i.Category == "Pipe" && i.Unit == "m").Sum(i => i.Quantity);
+            double ductM = sorted.Where(i => i.Category == "Duct" && i.Unit == "m").Sum(i => i.Quantity);
+            double ductM2 = sorted.Where(i => i.Category == "Duct" && i.Unit == "m2").Sum(i => i.Quantity);
+            double ductKg = DuctGauges.Sum(g => g.WeightKg);
+            double flexM = sorted.Where(i => i.Category == "Flex" && i.Unit == "m").Sum(i => i.Quantity);
+            double insM = sorted.Where(i => i.Category == "Insulation" && i.Unit == "m").Sum(i => i.Quantity);
+            double fitCnt = sorted.Where(i => i.Category == "Fitting").Sum(i => i.Quantity);
+            double vlvCnt = sorted.Where(i => i.Category == "Valve").Sum(i => i.Quantity);
+
+            var summary = new XlsxSheet
+            {
+                Name = "Summary",
+                Headers = new List<string> { "Metric", "Value", "Unit" },
+                Rows = new List<object[]>
+                {
+                    new object[] { "Line items", sorted.Count, "rows" },
+                    new object[] { "Pipe length", pipeM, "m" },
+                    new object[] { "Duct length", ductM, "m" },
+                    new object[] { "Duct sheet area", ductM2, "m2" },
+                    new object[] { "Duct sheet weight", ductKg, "kg" },
+                    new object[] { "Flexible duct length", flexM, "m" },
+                    new object[] { "Insulation length", insM, "m" },
+                    new object[] { "Fittings", fitCnt, "nos" },
+                    new object[] { "Valves & dampers", vlvCnt, "nos" },
+                },
+                Notes = new List<string> { MeasurementNote },
+            };
+
+            var gaugeRows = DuctGauges.OrderBy(g => g.System).ThenByDescending(g => g.Gauge)
+                .Select(g => new object[] { g.System, g.Gauge, g.ThicknessMm, g.KgPerM2, g.AreaM2, g.WasteFactor, g.WeightKg })
+                .ToList();
+            bool hasGaugeTotal = gaugeRows.Count > 0;
+            if (hasGaugeTotal)
+            {
+                gaugeRows.Add(new object[]
+                {
+                    "TOTAL", "", "", "", DuctGauges.Sum(g => g.AreaM2), "", DuctGauges.Sum(g => g.WeightKg),
+                });
+            }
+            var ductGaugeSheet = new XlsxSheet
+            {
+                Name = "Duct by Gauge",
+                Headers = new List<string> { "System", "Gauge (ga)", "Thickness (mm)", "kg/m2", "Area (m2)", "Waste Factor", "Weight (kg)" },
+                Rows = gaugeRows,
+                LastRowIsTotal = hasGaugeTotal,
+                Notes = new List<string> { MeasurementNote },
+            };
+
+            XlsxSheet CatSheet(string name, Func<BoqItem, bool> pred) => new()
+            {
+                Name = name,
+                Headers = new List<string> { "Discipline", "System", "Category", "Description", "Size", "Unit", "Quantity" },
+                Rows = sorted.Where(pred)
+                    .Select(i => new object[] { i.Discipline, i.System, i.Category, i.Description, i.Size, i.Unit, i.Quantity })
+                    .ToList(),
+                Notes = new List<string> { MeasurementNote },
+            };
+
+            return new List<XlsxSheet>
+            {
+                summary,
+                ductGaugeSheet,
+                CatSheet("Ducts & Flex", i => i.Category == "Duct" || i.Category == "Flex"),
+                CatSheet("Pipes", i => i.Category == "Pipe"),
+                CatSheet("Fittings & Valves", i => i.Category == "Fitting" || i.Category == "Valve"),
+                CatSheet("Insulation", i => i.Category == "Insulation"),
+            };
+        }
+
         public IEnumerable<string> ToSummaryLines()
         {
             var sorted = Sorted();
@@ -76,10 +183,12 @@ namespace OFluid
             double pipeM = sorted.Where(i => i.Category == "Pipe" && i.Unit == "m").Sum(i => i.Quantity);
             double ductM = sorted.Where(i => i.Category == "Duct" && i.Unit == "m").Sum(i => i.Quantity);
             double ductM2 = sorted.Where(i => i.Category == "Duct" && i.Unit == "m2").Sum(i => i.Quantity);
+            double ductKg = DuctGauges.Sum(g => g.WeightKg);
             double flexM = sorted.Where(i => i.Category == "Flex" && i.Unit == "m").Sum(i => i.Quantity);
             double fitCnt = sorted.Where(i => i.Category == "Fitting").Sum(i => i.Quantity);
             double vlvCnt = sorted.Where(i => i.Category == "Valve").Sum(i => i.Quantity);
-            yield return $"BOQ: {sorted.Count} line items | Pipe {pipeM:0.00} m | Duct {ductM:0.00} m ({ductM2:0.00} m2) | Flex {flexM:0.00} m | Fittings {fitCnt:0} nos | Valves {vlvCnt:0} nos";
+            string kgPart = ductKg > 0 ? $", {ductKg:0.0} kg" : "";
+            yield return $"BOQ: {sorted.Count} line items | Pipe {pipeM:0.00} m | Duct {ductM:0.00} m ({ductM2:0.00} m2{kgPart}) | Flex {flexM:0.00} m | Fittings {fitCnt:0} nos | Valves {vlvCnt:0} nos";
         }
 
         static string Esc(string s)
@@ -102,28 +211,44 @@ namespace OFluid
             return 0;
         }
 
+        /// <summary>Extracts true fitting size from ROLE:SIZE XData role tags, falling back to host run size.</summary>
+        public static string ExtractRoleSize(string role, string fallbackSize)
+        {
+            if (string.IsNullOrEmpty(role)) return fallbackSize ?? "";
+            if (role.StartsWith("VALVE:", StringComparison.OrdinalIgnoreCase)) return fallbackSize ?? "";
+            int colon = role.IndexOf(':');
+            if (colon >= 0 && colon < role.Length - 1)
+            {
+                string sz = role.Substring(colon + 1).Split('@')[0].Trim();
+                if (sz.Length > 0) return sz;
+            }
+            return fallbackSize ?? "";
+        }
+
         public static string DescribeRole(string role)
         {
             if (string.IsNullOrEmpty(role)) return "Fitting";
-            if (role.StartsWith("ELBOW-MITER", StringComparison.OrdinalIgnoreCase)) return "Elbow mitered (vanes)";
-            if (role.StartsWith("ELBOW-90", StringComparison.OrdinalIgnoreCase)) return "Elbow 90 deg";
-            if (role.StartsWith("ELBOW-45", StringComparison.OrdinalIgnoreCase)) return "Elbow 45 deg";
-            if (role.StartsWith("ELBOW-UP", StringComparison.OrdinalIgnoreCase)) return "Elbow up";
-            if (role.StartsWith("ELBOW-DOWN", StringComparison.OrdinalIgnoreCase)) return "Elbow down";
-            if (role.StartsWith("ELBOW", StringComparison.OrdinalIgnoreCase)) return "Elbow";
-            if (role.StartsWith("Y-BRANCH", StringComparison.OrdinalIgnoreCase)) return "Y-branch 45 deg";
-            if (role.StartsWith("CROSS", StringComparison.OrdinalIgnoreCase)) return "Cross 4-way";
-            if (role.StartsWith("TAKEOFF", StringComparison.OrdinalIgnoreCase)) return "Shoe / conical take-off";
-            if (role.StartsWith("TEE-UP", StringComparison.OrdinalIgnoreCase)) return "Tee up";
-            if (role.StartsWith("TEE-DOWN", StringComparison.OrdinalIgnoreCase)) return "Tee down";
-            if (role.StartsWith("TEE", StringComparison.OrdinalIgnoreCase)) return "Tee";
-            if (role.StartsWith("RISER", StringComparison.OrdinalIgnoreCase)) return "Riser tee";
-            if (role.StartsWith("REDUCER", StringComparison.OrdinalIgnoreCase)) return "Reducer / transition";
-            if (role.StartsWith("CAP", StringComparison.OrdinalIgnoreCase)) return "End cap";
-            if (role.StartsWith("COUPLING", StringComparison.OrdinalIgnoreCase)) return "Grooved coupling";
             if (role.StartsWith("VALVE:", StringComparison.OrdinalIgnoreCase)) return "Valve: " + role.Substring(6).Split('@')[0];
             if (role.StartsWith("VALVE@", StringComparison.OrdinalIgnoreCase)) return "Valve";
-            return role;
+            int colon = role.IndexOf(':');
+            string kind = colon >= 0 ? role.Substring(0, colon) : role;
+            if (kind.StartsWith("ELBOW-MITER", StringComparison.OrdinalIgnoreCase)) return "Elbow mitered (vanes)";
+            if (kind.StartsWith("ELBOW-90", StringComparison.OrdinalIgnoreCase)) return "Elbow 90 deg";
+            if (kind.StartsWith("ELBOW-45", StringComparison.OrdinalIgnoreCase)) return "Elbow 45 deg";
+            if (kind.StartsWith("ELBOW-UP", StringComparison.OrdinalIgnoreCase)) return "Elbow up";
+            if (kind.StartsWith("ELBOW-DOWN", StringComparison.OrdinalIgnoreCase)) return "Elbow down";
+            if (kind.StartsWith("ELBOW", StringComparison.OrdinalIgnoreCase)) return "Elbow";
+            if (kind.StartsWith("Y-BRANCH", StringComparison.OrdinalIgnoreCase)) return "Y-branch 45 deg";
+            if (kind.StartsWith("CROSS", StringComparison.OrdinalIgnoreCase)) return "Cross 4-way";
+            if (kind.StartsWith("TAKEOFF", StringComparison.OrdinalIgnoreCase)) return "Shoe / conical take-off";
+            if (kind.StartsWith("TEE-UP", StringComparison.OrdinalIgnoreCase)) return "Tee up";
+            if (kind.StartsWith("TEE-DOWN", StringComparison.OrdinalIgnoreCase)) return "Tee down";
+            if (kind.StartsWith("TEE", StringComparison.OrdinalIgnoreCase)) return "Tee";
+            if (kind.StartsWith("RISER", StringComparison.OrdinalIgnoreCase)) return "Riser tee";
+            if (kind.StartsWith("REDUCER", StringComparison.OrdinalIgnoreCase)) return "Reducer / transition";
+            if (kind.StartsWith("CAP", StringComparison.OrdinalIgnoreCase)) return "End cap";
+            if (kind.StartsWith("COUPLING", StringComparison.OrdinalIgnoreCase)) return "Grooved coupling";
+            return kind;
         }
     }
 }

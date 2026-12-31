@@ -6,9 +6,6 @@ using Autodesk.AutoCAD.DatabaseServices;
 
 namespace OFluid
 {
-    /// <summary>End event: Up / Down = elbow or tee turning up/down; Both = riser tee; Cap = closed end cap.</summary>
-    public enum VEvt { None = 0, Up = 1, Down = 2, Both = 3, Cap = 4 }
-
     public class ValveEvt
     {
         public double Dist;         // distance of the valve centre along the run (mm)
@@ -40,9 +37,10 @@ namespace OFluid
         public List<TeeEvt> Tees = new();
         public List<ValveEvt> Valves = new();
 
-        // v2 extended metadata (stored in XData slot [11] for full backwards compatibility with v1 runs)
+        // v2 extended metadata (stored in XData slot [11] + optional chunk continuations for full backwards compatibility)
+        public int SchemaVersion = 21;
         public double? Elevation;           // metres (e.g. +3.10)
-        public string ElevRef = "BOD";      // BOD | BOP | COP | IL
+        public string ElevRef = "BOD";      // BOD | COD | TOD | BOP | COP | TOP | IL
         public double Slope;                // percent (e.g. 1.0 = 1%)
         public double InsulationMm;         // insulation thickness per side (mm)
         public string Align = "C";          // reducer/transition alignment: C | L | R
@@ -50,7 +48,10 @@ namespace OFluid
         public bool FlipFlow;               // flip duct shoe / drainage wye flow direction
         public bool UseMLeader;             // render tag as MLeader instead of MText
         public bool IsFlex;                 // corrugated flexible duct run
+        public double StartRiseM;           // recorded vertical rise/drop height at port 0 (m)
+        public double EndRiseM;             // recorded vertical rise/drop height at port 1 (m)
         public List<(int seg, double a, double b)> Breaks = new(); // crossing break intervals (mm along seg)
+        public Dictionary<string, string> UnknownExtras = new(StringComparer.OrdinalIgnoreCase);
 
         public static void EnsureApp(Database db, Transaction tr)
         {
@@ -107,7 +108,22 @@ namespace OFluid
                 Tag = Convert.ToInt32(a[7].Value) != 0,
                 Suffix = a[8].Value as string ?? "",
             };
-            if (a.Length > 9 && a[9].Value is string tees && tees.Length > 0)
+            var teeParts = new List<string>();
+            var valveParts = new List<string>();
+            var extraParts = new List<string>();
+            if (a.Length > 9 && a[9].Value is string t0) teeParts.Add(t0);
+            if (a.Length > 10 && a[10].Value is string v0) valveParts.Add(v0);
+            if (a.Length > 11 && a[11].Value is string e0) extraParts.Add(e0);
+            for (int i = 12; i < a.Length; i++)
+            {
+                if (a[i].Value is not string chunk) continue;
+                if (chunk.StartsWith("T+", StringComparison.Ordinal)) teeParts.Add(chunk.Substring(2));
+                else if (chunk.StartsWith("V+", StringComparison.Ordinal)) valveParts.Add(chunk.Substring(2));
+                else if (chunk.StartsWith("E+", StringComparison.Ordinal)) extraParts.Add(chunk.Substring(2));
+            }
+
+            string tees = GeometryMath.JoinStringChunks(teeParts);
+            if (tees.Length > 0)
             {
                 foreach (var t in tees.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
                 {
@@ -116,7 +132,8 @@ namespace OFluid
                         d.Tees.Add(new TeeEvt { Dist = dd, Kind = (VEvt)int.Parse(p[1], CultureInfo.InvariantCulture) });
                 }
             }
-            if (a.Length > 10 && a[10].Value is string vs && vs.Length > 0)
+            string vs = GeometryMath.JoinStringChunks(valveParts);
+            if (vs.Length > 0)
             {
                 foreach (var t in vs.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
                 {
@@ -125,9 +142,11 @@ namespace OFluid
                         d.Valves.Add(new ValveEvt { Dist = dd, Type = p[1], Flags = p.Length >= 3 ? (p[2] ?? "") : "" });
                 }
             }
-            if (a.Length > 11 && a[11].Value is string extras && extras.Length > 0)
+            string extras = GeometryMath.JoinStringChunks(extraParts);
+            if (extras.Length > 0)
             {
                 var ex = GeometryMath.ParseExtras(extras);
+                d.SchemaVersion = ex.SchemaVersion;
                 d.Elevation = ex.Elevation;
                 if (!string.IsNullOrEmpty(ex.ElevRef)) d.ElevRef = ex.ElevRef;
                 d.Slope = ex.Slope;
@@ -137,7 +156,10 @@ namespace OFluid
                 d.FlipFlow = ex.FlipFlow;
                 d.UseMLeader = ex.UseMLeader;
                 d.IsFlex = ex.IsFlex;
+                d.StartRiseM = ex.StartRiseM;
+                d.EndRiseM = ex.EndRiseM;
                 d.Breaks = ex.Breaks ?? new();
+                d.UnknownExtras = ex.Unknown ?? new(StringComparer.OrdinalIgnoreCase);
             }
             return d;
         }
@@ -152,6 +174,7 @@ namespace OFluid
             }));
             string extras = GeometryMath.FormatExtras(new RunExtras
             {
+                SchemaVersion = SchemaVersion > 0 ? SchemaVersion : 21,
                 Elevation = Elevation,
                 ElevRef = ElevRef,
                 Slope = Slope,
@@ -161,9 +184,16 @@ namespace OFluid
                 FlipFlow = FlipFlow,
                 UseMLeader = UseMLeader,
                 IsFlex = IsFlex,
+                StartRiseM = StartRiseM,
+                EndRiseM = EndRiseM,
                 Breaks = Breaks,
+                Unknown = UnknownExtras,
             });
-            o.XData = new ResultBuffer(
+            var tc = GeometryMath.SplitStringChunks(tees, 200);
+            var vc = GeometryMath.SplitStringChunks(valves, 200);
+            var ec = GeometryMath.SplitStringChunks(extras, 200);
+            var values = new List<TypedValue>
+            {
                 new TypedValue((int)DxfCode.ExtendedDataRegAppName, App),
                 new TypedValue((int)DxfCode.ExtendedDataAsciiString, "PATH"),
                 new TypedValue((int)DxfCode.ExtendedDataAsciiString, FamilyId ?? ""),
@@ -173,9 +203,14 @@ namespace OFluid
                 new TypedValue((int)DxfCode.ExtendedDataInteger16, (short)EndEvt),
                 new TypedValue((int)DxfCode.ExtendedDataInteger16, (short)(Tag ? 1 : 0)),
                 new TypedValue((int)DxfCode.ExtendedDataAsciiString, Suffix ?? ""),
-                new TypedValue((int)DxfCode.ExtendedDataAsciiString, tees),
-                new TypedValue((int)DxfCode.ExtendedDataAsciiString, valves),
-                new TypedValue((int)DxfCode.ExtendedDataAsciiString, extras));
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, tc[0]),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, vc[0]),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, ec[0]),
+            };
+            for (int k = 1; k < tc.Count; k++) values.Add(new TypedValue((int)DxfCode.ExtendedDataAsciiString, "T+" + tc[k]));
+            for (int k = 1; k < vc.Count; k++) values.Add(new TypedValue((int)DxfCode.ExtendedDataAsciiString, "V+" + vc[k]));
+            for (int k = 1; k < ec.Count; k++) values.Add(new TypedValue((int)DxfCode.ExtendedDataAsciiString, "E+" + ec[k]));
+            o.XData = new ResultBuffer(values.ToArray());
         }
 
         public static void MarkGenerated(Entity e, Handle owner, string role)
@@ -198,6 +233,7 @@ namespace OFluid
             Suffix = Suffix,
             Tees = Tees.Select(t => new TeeEvt { Dist = t.Dist, Kind = t.Kind }).ToList(),
             Valves = Valves.Select(v => new ValveEvt { Dist = v.Dist, Type = v.Type, Flags = v.Flags }).ToList(),
+            SchemaVersion = SchemaVersion,
             Elevation = Elevation,
             ElevRef = ElevRef,
             Slope = Slope,
@@ -207,7 +243,10 @@ namespace OFluid
             FlipFlow = FlipFlow,
             UseMLeader = UseMLeader,
             IsFlex = IsFlex,
+            StartRiseM = StartRiseM,
+            EndRiseM = EndRiseM,
             Breaks = Breaks.Select(b => (b.seg, b.a, b.b)).ToList(),
+            UnknownExtras = new Dictionary<string, string>(UnknownExtras, StringComparer.OrdinalIgnoreCase),
         };
     }
 }

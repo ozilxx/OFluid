@@ -48,6 +48,21 @@ namespace OFluid
             }
         }
 
+        public static void MergeFrom(string catalogFolder)
+        {
+            var f = Path.Combine(catalogFolder, "Valves", "valves.json");
+            if (!File.Exists(f)) return;
+            var extra = JsonSerializer.Deserialize<FileModel>(File.ReadAllText(f), new JsonSerializerOptions { ReadCommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true })?.Valves;
+            if (extra == null) return;
+            foreach (var v in extra)
+            {
+                if (string.IsNullOrEmpty(v?.Id)) continue;
+                int idx = All.FindIndex(x => string.Equals(x.Id, v.Id, StringComparison.OrdinalIgnoreCase));
+                if (idx >= 0) All[idx] = v;
+                else All.Add(v);
+            }
+        }
+
         public static ValveType Get(string id) =>
             All.FirstOrDefault(v => string.Equals(v.Id, id, StringComparison.OrdinalIgnoreCase));
 

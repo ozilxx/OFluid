@@ -206,7 +206,7 @@ namespace OFluid
         // ---------- Elbows ----------
         public static (double ce, double hub, double r) ElbowGeom(Dims d, double defl, bool mitered = false)
         {
-            if (mitered && d.Fam.IsRect && Math.Abs(Math.Abs(defl) - 90) <= 5)
+            if (mitered && d.Fam.IsRect && Math.Abs(Math.Abs(defl) - 90) <= 1.5)
             {
                 double ceM = d.W / 2 + d.Fam.Collar;
                 return (ceM, d.Fam.Collar, 0);
@@ -218,7 +218,7 @@ namespace OFluid
             return (ce, hub, r);
         }
 
-        /// <summary>SMACNA square/mitered 90 deg rectangular duct elbow with double-thickness turning vanes.</summary>
+        /// <summary>SMACNA square/mitered 90 deg rectangular duct elbow with schematic turning vanes.</summary>
         public static List<Entity> MiteredElbow(Dims d, double defl)
         {
             var ents = new List<Entity>();
@@ -316,9 +316,10 @@ namespace OFluid
         static List<Entity> TakeOff(Dims run, Dims br, double branchAng, bool flipFlow = false)
         {
             var ents = new List<Entity>();
+            double a = Math.Abs(branchAng) * Deg;
+            if (Math.Abs(Math.Sin(a)) < 0.08) return ents;
             var ts = TeeSizing(run, br, branchAng);
             double s = Math.Sign(branchAng); if (s == 0) s = 1;
-            double a = Math.Abs(branchAng) * Deg;
             var b = new Vector2d(Math.Cos(a), Math.Sin(a));
             var nb = b.GetPerpendicularVector();
             double wr = ts.WRun, wb = ts.WBranch, ceB = ts.CEBranch;
@@ -327,7 +328,16 @@ namespace OFluid
             double tr = (wr / 2 + nb.Y * wb / 2) / b.Y;
             double tl = (wr / 2 - nb.Y * wb / 2) / b.Y;
             var pts = new List<Point2d>();
-            if (run.Fam.IsRect && Math.Abs(Math.Abs(branchAng) - 90) < 3)
+            if (run.Fam.IsRect && br.Fam.Shape == "round")
+            {
+                // Conical / bellmouth spin-in collar from rectangular main wall to round branch
+                double c = Math.Min(wb * 0.18, 40.0);
+                double baseT = Math.Max(tr, tl);
+                double mid = baseT + Math.Min(65.0, Math.Max(20.0, (ceB - baseT) * 0.4));
+                pts.Add(qr(tr) - nb * c); pts.Add(qr(mid)); pts.Add(qr(ceB));
+                pts.Add(ql(ceB)); pts.Add(ql(mid)); pts.Add(ql(tl) + nb * c);
+            }
+            else if (run.Fam.IsRect && Math.Abs(Math.Abs(branchAng) - 90) < 3)
             {
                 double sh = Math.Min(Catalog.Shoe(wb), Math.Max(0, ceB - wr / 2 - 60));
                 pts.Add(qr(tr)); pts.Add(qr(ceB)); pts.Add(ql(ceB));
@@ -341,10 +351,12 @@ namespace OFluid
             }
             else { pts.Add(qr(tr)); pts.Add(qr(ceB)); pts.Add(ql(ceB)); pts.Add(ql(tl)); }
             if (s < 0) for (int i = 0; i < pts.Count; i++) pts[i] = new Point2d(pts[i].X, -pts[i].Y);
-            if (flipFlow) for (int i = 0; i < pts.Count; i++) pts[i] = new Point2d(-pts[i].X, pts[i].Y);
+            bool effFlip = flipFlow && Math.Abs(Math.Abs(branchAng) - 90) <= 5;
+            if (effFlip) for (int i = 0; i < pts.Count; i++) pts[i] = new Point2d(-pts[i].X, pts[i].Y);
             ents.Add(Poly(false, pts.ToArray()));
-            var bdir = new Vector2d(flipFlow ? -b.X : b.X, b.Y * s);
-            FaceDetail(ents, br.Fam == run.Fam ? br : run, Point2d.Origin + bdir * ceB, bdir);
+            var bdir = new Vector2d(effFlip ? -b.X : b.X, b.Y * s);
+            var brDetail = (br.Fam == run.Fam || (run.Fam.IsDuct && br.Fam.IsDuct)) ? br : run;
+            FaceDetail(ents, brDetail, Point2d.Origin + bdir * ceB, bdir);
             return ents;
         }
 
@@ -352,9 +364,10 @@ namespace OFluid
         {
             if (run.Fam.IsDuct) return TakeOff(run, br, branchAng, flipFlow);
             var ents = new List<Entity>();
+            double a = Math.Abs(branchAng) * Deg;
+            if (Math.Abs(Math.Sin(a)) < 0.08) return ents;
             var ts = TeeSizing(run, br, branchAng);
             double s = Math.Sign(branchAng); if (s == 0) s = 1;
-            double a = Math.Abs(branchAng) * Deg;
             var b = new Vector2d(Math.Cos(a), Math.Sin(a));
             var nb = b.GetPerpendicularVector();
             double wr = ts.WRun, wb = ts.WBranch, ceR = ts.CERun, ceB = ts.CEBranch;
