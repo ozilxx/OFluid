@@ -1,0 +1,20 @@
+{
+  "note": "Editable project duct gauge schedule (not an automated SMACNA compliance certification).",
+  "material": "Galvanised steel",
+  "densityKgM3": 7850,
+  "wasteFactor": 1.0,
+  "rect": [
+    { "maxSideMm": 300,  "gauge": 26, "thicknessMm": 0.55 },
+    { "maxSideMm": 750,  "gauge": 24, "thicknessMm": 0.70 },
+    { "maxSideMm": 1350, "gauge": 22, "thicknessMm": 0.85 },
+    { "maxSideMm": 2100, "gauge": 20, "thicknessMm": 1.00 },
+    { "maxSideMm": 99999,"gauge": 18, "thicknessMm": 1.30 }
+  ],
+  "round": [
+    { "maxSideMm": 350,  "gauge": 26, "thicknessMm": 0.55 },
+    { "maxSideMm": 630,  "gauge": 24, "thicknessMm": 0.70 },
+    { "maxSideMm": 900,  "gauge": 22, "thicknessMm": 0.85 },
+    { "maxSideMm": 1250, "gauge": 20, "thicknessMm": 1.00 },
+    { "maxSideMm": 99999,"gauge": 18, "thicknessMm": 1.30 }
+  ]
+}

@@ -9,22 +9,25 @@ using Autodesk.AutoCAD.Geometry;
 namespace OFluid
 {
     /// <summary>
-    /// Builds true-size plan fitting blocks that look like the real product:
-    ///  - PP-R (socket fusion): wide socket body, pipe-stop line inside each socket, tight bend.
-    ///  - Steel threaded: malleable body with beaded ends.  Steel grooved: long-radius body + bolted couplings.
-    ///  - PVC-U drainage: pipe-size body with push-fit sockets at every end.
-    ///  - Ducts: radius elbows (rect) / gored elbows (round), flanges at joints, shoe / conical branches.
-    /// Each fitting is a named block (OF2_...) on layer 0 / ByBlock.
+    /// Builds true-size plan fitting blocks (in mm; scaled at insertion by drawing unit factor):
+    ///  - PP-R / Copper: socket fusion/brazed body with pipe-stop line (160 mm PP-R uses butt fusion).
+    ///  - Steel: malleable threaded body with bead, or long-radius grooved + bolted couplings.
+    ///  - PVC-U: push-fit sockets; 45 deg Wye + elbow for horizontal drainage branches.
+    ///  - HDPE: electrofusion collars.
+    ///  - Ducts: radius elbows (rect) / mitered elbows with turning vanes / gored elbows (round), flanges, shoe / conical taps.
     /// </summary>
     public static partial class FittingGeo
     {
         const double Deg = Math.PI / 180.0;
-        public const string Prefix = "OF3_";
+        public const string Prefix = "OF4_";
 
         static string F(double v) => v.ToString("0.#", CultureInfo.InvariantCulture);
         static string Clean(string s) => Regex.Replace(s ?? "", "[^A-Za-z0-9.x-]", "_");
 
         public static string Name(Dims d, string kind) => Clean($"{Prefix}{d.Fam.Id}_{d.Key}_{kind}");
+
+        static readonly Dictionary<Entity, double> HiddenEnts = new();
+        static T Hid<T>(T e, double size) where T : Entity { HiddenEnts[e] = size; return e; }
 
         public static ObjectId GetBlock(Database db, Transaction tr, string name, Func<List<Entity>> build)
         {
@@ -34,27 +37,59 @@ namespace OFluid
             bt.UpgradeOpen();
             var id = bt.Add(btr);
             tr.AddNewlyCreatedDBObject(btr, true);
-            foreach (var e in build())
-            {
-                e.Layer = "0";
-                e.ColorIndex = 0;          // ByBlock
-                if (HiddenEnts.TryGetValue(e, out double sz) && HiddenEnts.Remove(e))
-                {
-                    // parts of a fitting that lie under another one (seen from above): dashed
-                    e.Linetype = EnsureHidden(db, tr, out double pat);
-                    e.LinetypeScale = Math.Max(0.02, Math.Max(6, sz * 0.25) / (pat * (db.Ltscale > 1e-9 ? db.Ltscale : 1)));
-                }
-                else e.Linetype = "ByBlock";
-                e.LineWeight = LineWeight.ByBlock;
-                btr.AppendEntity(e);
-                tr.AddNewlyCreatedDBObject(e, true);
-            }
+            PopulateBlock(db, tr, btr, build());
             return id;
         }
 
-        static readonly Dictionary<Entity, double> HiddenEnts = new();
-        /// <summary>Marks a fitting entity as hidden (drawn dashed). size = pipe/duct width, sets the dash length.</summary>
-        static T Hid<T>(T e, double size) where T : Entity { HiddenEnts[e] = size; return e; }
+        static void PopulateBlock(Database db, Transaction tr, BlockTableRecord btr, List<Entity> built)
+        {
+            try
+            {
+                foreach (var e in built)
+                {
+                    e.Layer = "0";
+                    e.ColorIndex = 0; // ByBlock
+                    if (HiddenEnts.TryGetValue(e, out double sz))
+                    {
+                        HiddenEnts.Remove(e);
+                        e.Linetype = EnsureHidden(db, tr, out double pat);
+                        e.LinetypeScale = Math.Max(0.02, Math.Max(6, sz * 0.25) / (pat * (db.Ltscale > 1e-9 ? db.Ltscale : 1)));
+                    }
+                    else e.Linetype = "ByBlock";
+                    e.LineWeight = LineWeight.ByBlock;
+                    btr.AppendEntity(e);
+                    tr.AddNewlyCreatedDBObject(e, true);
+                }
+            }
+            finally
+            {
+                foreach (var e in built) HiddenEnts.Remove(e);
+            }
+        }
+
+        /// <summary>Erases unused OF4_* blocks so edited catalogue dimensions take effect on OFCATALOG.</summary>
+        public static int RefreshBlocks(Database db, Transaction tr)
+        {
+            int removed = 0;
+            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            var ids = new List<ObjectId>();
+            foreach (ObjectId id in bt)
+            {
+                var btr = (BlockTableRecord)tr.GetObject(id, OpenMode.ForRead);
+                if (btr.Name.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase)) ids.Add(id);
+            }
+            if (ids.Count == 0) return 0;
+            var idSet = new HashSet<ObjectId>(ids);
+            foreach (var id in idSet)
+            {
+                var btr = (BlockTableRecord)tr.GetObject(id, OpenMode.ForRead);
+                if (btr.GetBlockReferenceIds(true, false).Count == 0)
+                {
+                    try { btr.UpgradeOpen(); btr.Erase(); removed++; } catch { }
+                }
+            }
+            return removed;
+        }
 
         static string EnsureHidden(Database db, Transaction tr, out double pat)
         {
@@ -68,7 +103,6 @@ namespace OFluid
 
         // ---------- small geometry helpers ----------
         static Vector2d Dir(double angRad) => new(Math.Cos(angRad), Math.Sin(angRad));
-        static Vector2d Rot(Vector2d v, double deg) => v.RotateBy(deg * Deg);
 
         static Polyline Poly(bool closed, params (Point2d p, double bulge)[] pts)
         {
@@ -86,7 +120,6 @@ namespace OFluid
             return pl;
         }
 
-        /// <summary>Rectangle centred on c, length along u, width across u.</summary>
         static Polyline Rect(Point2d c, Vector2d u, double len, double width)
         {
             var n = u.GetPerpendicularVector();
@@ -111,16 +144,21 @@ namespace OFluid
             return p1 + d1 * t;
         }
 
-        // ---------- end details (what makes a fitting look real) ----------
-        /// <summary>Adds the detail of one fitting face. face = point on the centreline, uOut = direction out of the fitting.</summary>
+        // ---------- end details ----------
         public static void FaceDetail(List<Entity> ents, Dims d, Point2d face, Vector2d uOut)
         {
+            if (d.Butt)
+            {
+                // Butt fusion seam line
+                var n0 = uOut.GetPerpendicularVector();
+                ents.Add(L(face - n0 * (d.W / 2), face + n0 * (d.W / 2)));
+                return;
+            }
             var n = uOut.GetPerpendicularVector();
             switch (d.Style)
             {
                 case "socket":
                     {
-                        // pipe-stop line at the bottom of the fusion socket + slight chamfer of the socket mouth
                         double sd = d.Socket, w = d.FitW;
                         var p = face - uOut * sd;
                         ents.Add(L(p - n * (w / 2), p + n * (w / 2)));
@@ -131,7 +169,6 @@ namespace OFluid
                 case "steel":
                     if (d.Grooved && d.CplX > 0)
                     {
-                        // rigid coupling: housing + two bolt pads
                         ents.Add(Rect(face, uOut, d.CplZ, d.CplX));
                         double lug = d.CplX * 0.16;
                         ents.Add(Rect(face + n * (d.CplX / 2 + lug / 2), uOut, d.CplZ * 0.55, lug));
@@ -140,7 +177,6 @@ namespace OFluid
                     }
                     else
                     {
-                        // malleable fitting bead
                         double bl = Math.Max(d.FitW * 0.18, 3);
                         ents.Add(Rect(face - uOut * (bl / 2), uOut, bl, d.FitW * 1.12));
                     }
@@ -151,9 +187,15 @@ namespace OFluid
                         ents.Add(Rect(face - uOut * (sd / 2), uOut, sd, d.FitW));
                         break;
                     }
+                case "hdpe":
+                    {
+                        double cw = Math.Max(d.W * 0.22, 22);
+                        ents.Add(Rect(face, uOut, cw, d.FitW));
+                        ents.Add(L(face - n * (d.FitW / 2), face + n * (d.FitW / 2)));
+                        break;
+                    }
                 case "duct":
                     {
-                        // transverse joint: TDF/TDC T30 flange pair (two 30 mm profiles back to back)
                         double fl = 12, ext = d.Fam.IsRect ? 30 : 20;
                         ents.Add(Rect(face - uOut * (fl / 2), uOut, fl, d.W + 2 * ext));
                         break;
@@ -161,10 +203,14 @@ namespace OFluid
             }
         }
 
-        // ---------- Elbow in plan ----------
-        /// <summary>Geometry of an elbow: centre-to-face, straight hub from face, bend radius.</summary>
-        public static (double ce, double hub, double r) ElbowGeom(Dims d, double defl)
+        // ---------- Elbows ----------
+        public static (double ce, double hub, double r) ElbowGeom(Dims d, double defl, bool mitered = false)
         {
+            if (mitered && d.Fam.IsRect && Math.Abs(Math.Abs(defl) - 90) <= 1.5)
+            {
+                double ceM = d.W / 2 + d.Fam.Collar;
+                return (ceM, d.Fam.Collar, 0);
+            }
             double a = Math.Abs(defl) * Deg;
             double ce = d.ElbowCE(defl);
             double hub = d.ElbowHub(ce);
@@ -172,10 +218,44 @@ namespace OFluid
             return (ce, hub, r);
         }
 
-        /// <summary>
-        /// Elbow with signed deflection (deg, +left/-right). Local frame: flow arrives along +X
-        /// to the origin (vertex); first leg lies on -X, second leg leaves at angle = deflection.
-        /// </summary>
+        /// <summary>SMACNA square/mitered 90 deg rectangular duct elbow with schematic turning vanes.</summary>
+        public static List<Entity> MiteredElbow(Dims d, double defl)
+        {
+            var ents = new List<Entity>();
+            double s = Math.Sign(defl); if (s == 0) s = 1;
+            double w = d.W, hw = w / 2, col = d.Fam.Collar, ce = hw + col;
+            var d1 = new Vector2d(1, 0);
+            var d2 = new Vector2d(0, s);
+            var n1 = new Vector2d(0, s);
+            var O = Point2d.Origin;
+
+            // Outer L-corner to inner corner
+            var p1o = O - d1 * ce - n1 * hw;
+            var cornerOut = new Point2d(hw, -s * hw);
+            var p2o = new Point2d(hw, s * ce);
+            var p2i = new Point2d(-hw, s * ce);
+            var cornerIn = new Point2d(-hw, s * hw);
+            var p1i = new Point2d(-ce, s * hw);
+            ents.Add(Poly(true, p1o, cornerOut, p2o, p2i, cornerIn, p1i));
+
+            // Curved turning vanes evenly spaced along the 45 deg diagonal from inner corner (-hw, s*hw) to outer corner (+hw, -s*hw)
+            int vanes = Math.Max(3, Math.Min(7, (int)Math.Round(w / 140.0)));
+            double rv = Math.Min((w / (vanes + 1.0)) * 0.85, 110.0);
+            double bul = Math.Tan(Math.PI / 8) * s;
+            for (int i = 1; i <= vanes; i++)
+            {
+                double f = (double)i / (vanes + 1);
+                double dx = -hw + w * f;
+                double dy = hw - w * f;
+                var vStart = new Point2d(dx - 0.70710678 * rv, s * (dy - 0.29289322 * rv));
+                var vEnd = new Point2d(dx + 0.29289322 * rv, s * (dy + 0.70710678 * rv));
+                ents.Add(Poly(false, (vStart, bul), (vEnd, 0)));
+            }
+            FaceDetail(ents, d, O - d1 * ce, -d1);
+            FaceDetail(ents, d, O + d2 * ce, d2);
+            return ents;
+        }
+
         public static List<Entity> Elbow(Dims d, double defl)
         {
             var ents = new List<Entity>();
@@ -186,7 +266,6 @@ namespace OFluid
             var n1 = d1.GetPerpendicularVector(); var n2 = d2.GetPerpendicularVector();
             var O = Point2d.Origin;
             double bul = Math.Tan(a / 4) * s;
-            // outer side = opposite to the turn
             var f1o = O - d1 * ce - n1 * (s * w / 2); var p1o = O - d1 * t - n1 * (s * w / 2);
             var p2o = O + d2 * t - n2 * (s * w / 2); var f2o = O + d2 * ce - n2 * (s * w / 2);
             var f1i = O - d1 * ce + n1 * (s * w / 2); var f2i = O + d2 * ce + n2 * (s * w / 2);
@@ -202,7 +281,6 @@ namespace OFluid
 
             if (d.Fam.Shape == "round" && Math.Abs(defl) > 20)
             {
-                // gored elbow: 2 half gores + n full gores
                 int gores = Math.Abs(defl) > 60 ? 4 : 2;
                 var c = O - d1 * t + n1 * (s * r);
                 var v0 = (O - d1 * t) - c;
@@ -218,7 +296,7 @@ namespace OFluid
             return ents;
         }
 
-        // ---------- Tee / Y-branch in plan ----------
+        // ---------- Tee / Take-off / Cross / Drainage 45 Wye ----------
         public struct TeeSize { public double CERun, CEBranch, WRun, WBranch; }
 
         public static TeeSize TeeSizing(Dims run, Dims br, double branchAng)
@@ -235,26 +313,31 @@ namespace OFluid
             return new TeeSize { CERun = ceR, CEBranch = ceB, WRun = wr, WBranch = wb };
         }
 
-        /// <summary>
-        /// Duct take-off (the main duct stays continuous, the branch neck is fixed on its side).
-        /// Rect 90 deg: DW144 shoe (45 deg entry) on the side towards the start of the main (the fan),
-        /// so its slope faces the air flow. Round main: conical tap. Branch face has a flange.
-        /// </summary>
-        static List<Entity> TakeOff(Dims run, Dims br, double branchAng)
+        static List<Entity> TakeOff(Dims run, Dims br, double branchAng, bool flipFlow = false)
         {
             var ents = new List<Entity>();
+            double a = Math.Abs(branchAng) * Deg;
+            if (Math.Abs(Math.Sin(a)) < 0.08) return ents;
             var ts = TeeSizing(run, br, branchAng);
             double s = Math.Sign(branchAng); if (s == 0) s = 1;
-            double a = Math.Abs(branchAng) * Deg;
             var b = new Vector2d(Math.Cos(a), Math.Sin(a));
-            var nb = b.GetPerpendicularVector();          // side towards -X (start of the main = upstream for supply)
+            var nb = b.GetPerpendicularVector();
             double wr = ts.WRun, wb = ts.WBranch, ceB = ts.CEBranch;
             Point2d qr(double t) => Point2d.Origin - nb * (wb / 2) + b * t;
             Point2d ql(double t) => Point2d.Origin + nb * (wb / 2) + b * t;
             double tr = (wr / 2 + nb.Y * wb / 2) / b.Y;
             double tl = (wr / 2 - nb.Y * wb / 2) / b.Y;
             var pts = new List<Point2d>();
-            if (run.Fam.IsRect && Math.Abs(Math.Abs(branchAng) - 90) < 3)
+            if (run.Fam.IsRect && br.Fam.Shape == "round")
+            {
+                // Conical / bellmouth spin-in collar from rectangular main wall to round branch
+                double c = Math.Min(wb * 0.18, 40.0);
+                double baseT = Math.Max(tr, tl);
+                double mid = baseT + Math.Min(65.0, Math.Max(20.0, (ceB - baseT) * 0.4));
+                pts.Add(qr(tr) - nb * c); pts.Add(qr(mid)); pts.Add(qr(ceB));
+                pts.Add(ql(ceB)); pts.Add(ql(mid)); pts.Add(ql(tl) + nb * c);
+            }
+            else if (run.Fam.IsRect && Math.Abs(Math.Abs(branchAng) - 90) < 3)
             {
                 double sh = Math.Min(Catalog.Shoe(wb), Math.Max(0, ceB - wr / 2 - 60));
                 pts.Add(qr(tr)); pts.Add(qr(ceB)); pts.Add(ql(ceB));
@@ -268,46 +351,31 @@ namespace OFluid
             }
             else { pts.Add(qr(tr)); pts.Add(qr(ceB)); pts.Add(ql(ceB)); pts.Add(ql(tl)); }
             if (s < 0) for (int i = 0; i < pts.Count; i++) pts[i] = new Point2d(pts[i].X, -pts[i].Y);
+            bool effFlip = flipFlow && Math.Abs(Math.Abs(branchAng) - 90) <= 5;
+            if (effFlip) for (int i = 0; i < pts.Count; i++) pts[i] = new Point2d(-pts[i].X, pts[i].Y);
             ents.Add(Poly(false, pts.ToArray()));
-            var bdir = new Vector2d(b.X, b.Y * s);
-            FaceDetail(ents, br.Fam == run.Fam ? br : run, Point2d.Origin + bdir * ceB, bdir);
+            var bdir = new Vector2d(effFlip ? -b.X : b.X, b.Y * s);
+            var brDetail = (br.Fam == run.Fam || (run.Fam.IsDuct && br.Fam.IsDuct)) ? br : run;
+            FaceDetail(ents, brDetail, Point2d.Origin + bdir * ceB, bdir);
             return ents;
         }
 
-        /// <summary>Run along X centred on origin; branch leaves at signed angle (deg, +left).</summary>
-        public static List<Entity> Tee(Dims run, Dims br, double branchAng)
+        public static List<Entity> Tee(Dims run, Dims br, double branchAng, bool flipFlow = false)
         {
-            if (run.Fam.IsDuct) return TakeOff(run, br, branchAng);
+            if (run.Fam.IsDuct) return TakeOff(run, br, branchAng, flipFlow);
             var ents = new List<Entity>();
+            double a = Math.Abs(branchAng) * Deg;
+            if (Math.Abs(Math.Sin(a)) < 0.08) return ents;
             var ts = TeeSizing(run, br, branchAng);
             double s = Math.Sign(branchAng); if (s == 0) s = 1;
-            double a = Math.Abs(branchAng) * Deg;
             var b = new Vector2d(Math.Cos(a), Math.Sin(a));
-            var nb = b.GetPerpendicularVector();          // left of branch (upstream side for a 90 deg branch)
+            var nb = b.GetPerpendicularVector();
             double wr = ts.WRun, wb = ts.WBranch, ceR = ts.CERun, ceB = ts.CEBranch;
             Point2d qr(double t) => Point2d.Origin - nb * (wb / 2) + b * t;
             Point2d ql(double t) => Point2d.Origin + nb * (wb / 2) + b * t;
             double tr = (wr / 2 + nb.Y * wb / 2) / b.Y;
             double tl = (wr / 2 - nb.Y * wb / 2) / b.Y;
-            var pts = new List<Point2d> { new(-ceR, -wr / 2), new(ceR, -wr / 2), new(ceR, wr / 2) };
-            bool rectDuct = run.Fam.IsRect, roundDuct = run.Fam.Shape == "round";
-            if (rectDuct && Math.Abs(Math.Abs(branchAng) - 90) < 3)
-            {
-                // shoe (45 deg entry) branch take-off on the upstream side
-                double sh = Math.Min(Math.Max(wb * 0.25, 75), ceB - wr / 2 - 40);
-                if (sh < 10) sh = 0;
-                pts.Add(qr(tr)); pts.Add(qr(ceB)); pts.Add(ql(ceB));
-                if (sh > 0) { pts.Add(ql(tl + sh)); pts.Add(ql(tl) + nb * sh); }
-                else pts.Add(ql(tl));
-            }
-            else if (roundDuct)
-            {
-                // conical take-off: wider where it meets the main
-                double c = wb * 0.15, mid = tl + (ceB - tl) * 0.45;
-                pts.Add(qr(tr) - nb * c); pts.Add(qr(mid)); pts.Add(qr(ceB)); pts.Add(ql(ceB)); pts.Add(ql(mid)); pts.Add(ql(tl) + nb * c);
-            }
-            else { pts.Add(qr(tr)); pts.Add(qr(ceB)); pts.Add(ql(ceB)); pts.Add(ql(tl)); }
-            pts.Add(new(-ceR, wr / 2));
+            var pts = new List<Point2d> { new(-ceR, -wr / 2), new(ceR, -wr / 2), new(ceR, wr / 2), qr(tr), qr(ceB), ql(ceB), ql(tl), new(-ceR, wr / 2) };
             if (s < 0) for (int i = 0; i < pts.Count; i++) pts[i] = new Point2d(pts[i].X, -pts[i].Y);
             ents.Add(Poly(true, pts.ToArray()));
             var bdir = new Vector2d(b.X, b.Y * s);
@@ -317,36 +385,139 @@ namespace OFluid
             return ents;
         }
 
-        // ---------- Reducer / transition ----------
-        /// <summary>From x=0 (big end) to x=len (small end).</summary>
-        public static List<Entity> Reducer(Dims big, Dims small, double len)
+        /// <summary>4-way cross fitting for pipes (main along X, branches on +Y and -Y).</summary>
+        public static List<Entity> Cross(Dims run, Dims brLeft, Dims brRight)
         {
             var ents = new List<Entity>();
-            double w1 = big.Fam.IsDuct ? big.W : big.BodyW, w2 = small.Fam.IsDuct ? small.W : Math.Min(small.BodyW, w1);
-            // keep a straight hub at each end, taper in between
-            double h1 = big.Style == "socket" || big.Style == "pvc" ? Math.Min(big.Socket, len * 0.35) : 0;
-            double h2 = small.Style == "socket" ? Math.Min(small.Socket, len * 0.3) : 0;
-            if (big.Fam.EccentricReducer)
-                ents.Add(Poly(true, new Point2d(0, -w1 / 2), new Point2d(len, -w1 / 2), new Point2d(len, -w1 / 2 + w2),
-                    new Point2d(len - h2, -w1 / 2 + w2), new Point2d(h1, w1 / 2), new Point2d(0, w1 / 2)));
-            else
-                ents.Add(Poly(true, new Point2d(0, -w1 / 2), new Point2d(h1, -w1 / 2), new Point2d(len - h2, -w2 / 2), new Point2d(len, -w2 / 2),
-                    new Point2d(len, w2 / 2), new Point2d(len - h2, w2 / 2), new Point2d(h1, w1 / 2), new Point2d(0, w1 / 2)));
-            FaceDetail(ents, big, new Point2d(0, 0), new Vector2d(-1, 0));
-            if (small.Style != "pvc") FaceDetail(ents, small, new Point2d(len, 0), new Vector2d(1, 0));
+            var tL = TeeSizing(run, brLeft, 90);
+            var tR = TeeSizing(run, brRight, -90);
+            double ceR = Math.Max(tL.CERun, tR.CERun);
+            double wr = run.BodyW, wbL = tL.WBranch, wbR = tR.WBranch;
+            double ceBL = tL.CEBranch, ceBR = tR.CEBranch;
+            ents.Add(Poly(true,
+                new Point2d(-ceR, -wr / 2), new Point2d(-wbR / 2, -wr / 2),
+                new Point2d(-wbR / 2, -ceBR), new Point2d(wbR / 2, -ceBR),
+                new Point2d(wbR / 2, -wr / 2), new Point2d(ceR, -wr / 2),
+                new Point2d(ceR, wr / 2), new Point2d(wbL / 2, wr / 2),
+                new Point2d(wbL / 2, ceBL), new Point2d(-wbL / 2, ceBL),
+                new Point2d(-wbL / 2, wr / 2), new Point2d(-ceR, wr / 2)));
+            FaceDetail(ents, run, new Point2d(-ceR, 0), new Vector2d(-1, 0));
+            FaceDetail(ents, run, new Point2d(ceR, 0), new Vector2d(1, 0));
+            FaceDetail(ents, brLeft.Fam == run.Fam ? brLeft : run, new Point2d(0, ceBL), new Vector2d(0, 1));
+            FaceDetail(ents, brRight.Fam == run.Fam ? brRight : run, new Point2d(0, -ceBR), new Vector2d(0, -1));
             return ents;
         }
 
-        // ---------- Vertical fittings (elbow up / down, tee up / down, riser tee) ----------
+        /// <summary>Drainage horizontal 90 deg branch rendered as a 45 deg Wye + 45 deg elbow sweep.</summary>
+        public static (double ceRun, double ceBranch) DrainageWye90Sizing(Dims run, Dims br)
+        {
+            var y = TeeSizing(run, br, 45);
+            double ceB = y.CEBranch * 0.7071 + br.ElbowCE(45) * 0.5 + br.W * 0.4;
+            return (y.CERun, Math.Max(ceB, run.BodyW / 2 + br.ElbowCE(45) + 20));
+        }
+
+        public static List<Entity> DrainageWye90(Dims run, Dims br, double sign, bool flipFlow = false)
+        {
+            var ents = new List<Entity>();
+            var sz = DrainageWye90Sizing(run, br);
+            double s = sign < 0 ? -1 : 1;
+            double wr = run.BodyW, wb = Math.Min(wr, br.BodyW);
+            double ceR = sz.ceRun, ceB = sz.ceBranch;
+            double sweep = Math.Min(wb * 0.75 + 25, ceB - wr / 2 - 15);
+            double xShift = flipFlow ? sweep : -sweep;
+
+            // Main pipe + swept 45-degree branch leg curving into 90 degrees
+            var pts = new List<Point2d>
+            {
+                new(-ceR, -wr / 2), new(ceR, -wr / 2), new(ceR, wr / 2),
+                new(Math.Max(wb / 2, xShift + wb / 2 + sweep * 0.4), wr / 2),
+                new(wb / 2, wr / 2 + sweep),
+                new(wb / 2, ceB),
+                new(-wb / 2, ceB),
+                new(-wb / 2, wr / 2 + sweep * 0.7),
+                new(Math.Min(-wb / 2, xShift - wb / 2 + sweep * 0.2), wr / 2),
+                new(-ceR, wr / 2),
+            };
+            if (flipFlow)
+                pts = new List<Point2d>
+                {
+                    new(-ceR, -wr / 2), new(ceR, -wr / 2), new(ceR, wr / 2),
+                    new(Math.Max(wb / 2, sweep + wb * 0.35), wr / 2),
+                    new(wb / 2, wr / 2 + sweep * 0.7),
+                    new(wb / 2, ceB),
+                    new(-wb / 2, ceB),
+                    new(-wb / 2, wr / 2 + sweep),
+                    new(-wb / 2 - sweep * 0.4, wr / 2),
+                    new(-ceR, wr / 2),
+                };
+            if (s < 0) for (int i = 0; i < pts.Count; i++) pts[i] = new Point2d(pts[i].X, -pts[i].Y);
+            ents.Add(Poly(true, pts.ToArray()));
+            // Swept hub seam line
+            ents.Add(L(-wb / 2, s * (wr / 2 + sweep), wb / 2, s * (wr / 2 + sweep)));
+            FaceDetail(ents, run, new Point2d(-ceR, 0), new Vector2d(-1, 0));
+            FaceDetail(ents, run, new Point2d(ceR, 0), new Vector2d(1, 0));
+            FaceDetail(ents, br.Fam == run.Fam ? br : run, new Point2d(0, s * ceB), new Vector2d(0, s));
+            return ents;
+        }
+
+        // ---------- Reducer / transition ----------
+        /// <summary>From x=0 (big end) to x=len (small end). align: C (concentric) | L (top flush) | R (bottom flush).</summary>
+        public static List<Entity> Reducer(Dims big, Dims small, double len, string align = "C")
+        {
+            var ents = new List<Entity>();
+            double w1 = big.Fam.IsDuct ? big.W : big.BodyW;
+            double w2 = small.Fam.IsDuct ? small.W : Math.Min(small.BodyW, w1);
+            double h1 = big.Style == "socket" || big.Style == "pvc" || big.Style == "hdpe" ? Math.Min(big.Socket, len * 0.35) : 0;
+            double h2 = small.Style == "socket" || small.Style == "hdpe" ? Math.Min(small.Socket, len * 0.3) : 0;
+            string effAlign = string.IsNullOrEmpty(align) ? (big.Fam.EccentricReducer ? "R" : "C") : align;
+            var coords = GeometryMath.ComputeReducerCoords(w1, w2, len, h1, h2, effAlign);
+            ents.Add(Poly(true, coords.Select(p => new Point2d(p.X, p.Y)).ToArray()));
+
+            // Height-only rectangular duct transition indicator (X lines)
+            if (big.Fam.IsRect && Math.Abs(big.W - small.W) < 0.5 && Math.Abs(big.H - small.H) > 0.5)
+            {
+                ents.Add(L(0, -w1 / 2, len, w1 / 2));
+                ents.Add(L(0, w1 / 2, len, -w1 / 2));
+            }
+            FaceDetail(ents, big, new Point2d(0, 0), new Vector2d(-1, 0));
+            double ySmall = (coords[3].Y + coords[4].Y) / 2.0;
+            if (small.Style != "pvc") FaceDetail(ents, small, new Point2d(len, ySmall), new Vector2d(1, 0));
+            return ents;
+        }
+
+        // ---------- End cap / blind flange ----------
+        public static List<Entity> EndCap(Dims d)
+        {
+            var ents = new List<Entity>();
+            if (d.Fam.IsDuct)
+            {
+                double ext = d.Fam.IsRect ? 30 : 20;
+                double w = d.W;
+                ents.Add(Rect(0, -w / 2 - ext, 14, w / 2 + ext));
+                ents.Add(L(14, -w / 2, 14, w / 2));
+                ents.Add(L(0, -w / 2, 14, w / 2));
+                ents.Add(L(0, w / 2, 14, -w / 2));
+                return ents;
+            }
+            double r = d.BodyW / 2;
+            double len = Math.Max(18, d.W * 0.45);
+            ents.Add(Poly(true,
+                (new Point2d(0, -r), 0),
+                (new Point2d(len * 0.45, -r), 1.0),
+                (new Point2d(len * 0.45, r), 0),
+                (new Point2d(0, r), 0)));
+            FaceDetail(ents, d, Point2d.Origin, new Vector2d(-1, 0));
+            return ents;
+        }
+
+        // ---------- Vertical fittings ----------
         public static double VertElbowCE(Dims d) => d.Fam.IsRect ? Math.Max(d.H, 150) : d.E90;
 
         public static double VertTeeCE(Dims d) =>
             d.Fam.IsRect ? d.H / 2 + 100 : d.Fam.IsDuct ? d.W / 2 + 75 : Math.Max(d.TeeRun, d.BodyW / 2 + 5);
 
-        /// <summary>Radius of the riser symbol (what a pipe continuing from a rise/drop is trimmed to).</summary>
         public static double RiserRadius(Dims d) => d.Fam.IsRect ? d.H / 2 : d.BodyW / 2;
 
-        /// <summary>up: X; down: diagonal + dot; both (riser tee): X + inner ring.</summary>
         static void SectionSymbol(List<Entity> ents, Dims d, VEvt kind)
         {
             if (d.Fam.IsRect)
@@ -361,7 +532,7 @@ namespace OFluid
             {
                 double r = d.BodyW / 2;
                 ents.Add(C(0, 0, r));
-                if (d.Style == "socket" || d.Style == "pvc") ents.Add(C(0, 0, d.W / 2));
+                if (d.Style == "socket" || d.Style == "pvc" || d.Style == "hdpe") ents.Add(C(0, 0, d.W / 2));
                 double k = r * Math.Sqrt(0.5);
                 ents.Add(L(-k, -k, k, k));
                 if (kind != VEvt.Down) ents.Add(L(-k, k, k, -k));
@@ -369,7 +540,6 @@ namespace OFluid
             }
         }
 
-        /// <summary>Elbow turned up/down at the end of a run. Leg lies on -X, vertical axis at origin.</summary>
         public static List<Entity> VertElbow(Dims d, bool up)
         {
             var ents = new List<Entity>();
@@ -383,13 +553,8 @@ namespace OFluid
             return ents;
         }
 
-        /// <summary>Centre-to-end of the elbow of a run that continues from a riser drawn by another run (edge = riser symbol edge).</summary>
         public static double RiserJoinCE(Dims d, double edge) => Math.Max(VertElbowCE(d), edge + Math.Max(50, d.BodyW * 0.5));
 
-        /// <summary>
-        /// Elbow of a run that continues from a riser (rise/drop or tee up/down) of another run on the other level:
-        /// the leg on -X meets the riser symbol at x = -edge; the symbol itself belongs to the other run.
-        /// </summary>
         public static List<Entity> RiserJoin(Dims d, double edge)
         {
             var ents = new List<Entity>();
@@ -401,14 +566,6 @@ namespace OFluid
             return ents;
         }
 
-        // ---------- Two runs on different levels joined by a riser (seen from above, as one assembly) ----------
-        // lower run -> elbow up -> riser -> elbow -> upper run. Looking down on the plan:
-        //  * the UPPER elbow is on top: its leg ends in its rounded back over the riser, drawn solid;
-        //  * the riser and the LOWER elbow are under it: hidden (dashed); only the part of the lower leg
-        //    that sticks out from under the upper elbow is solid.
-        // Ducts (SMACNA): the riser section under the upper elbow shows dashed diagonals (= going down).
-
-        /// <summary>Upper elbow of a riser assembly. Leg on -X, riser axis at the origin.</summary>
         public static List<Entity> UpperElbow(Dims d)
         {
             var ents = new List<Entity>();
@@ -416,9 +573,9 @@ namespace OFluid
             if (d.Fam.IsRect)
             {
                 double hx = d.H / 2, hy = d.W / 2;
-                ents.Add(Rect(-ce, -w / 2, hx, w / 2));             // leg + heel of the elbow over the riser
-                ents.Add(L(-hx, -w / 2, -hx, w / 2));               // where the turn down starts
-                ents.Add(Hid(L(-hx, -hy, hx, hy), w));              // riser below: dashed section marks
+                ents.Add(Rect(-ce, -w / 2, hx, w / 2));
+                ents.Add(L(-hx, -w / 2, -hx, w / 2));
+                ents.Add(Hid(L(-hx, -hy, hx, hy), w));
                 ents.Add(Hid(L(-hx, hy, hx, -hy), w));
             }
             else
@@ -427,10 +584,6 @@ namespace OFluid
             return ents;
         }
 
-        /// <summary>
-        /// Lower elbow of a riser assembly. Leg on -X, riser axis at the origin. From x = -t to the riser it lies
-        /// under the upper elbow and is dashed (t >= centre-to-end: the whole elbow is hidden).
-        /// </summary>
         public static List<Entity> LowerElbow(Dims d, double t)
         {
             var ents = new List<Entity>();
@@ -454,32 +607,26 @@ namespace OFluid
             return ents;
         }
 
-        /// <summary>
-        /// How far from the riser axis the lower elbow's leg (direction lDir) stays under the upper elbow
-        /// (leg direction uDir). Both directions point away from the riser.
-        /// </summary>
         public static double CoverLength(Dims upper, Vector2d uDir, Dims lower, Vector2d lDir)
         {
             double ce = VertElbowCE(lower);
             double cos = uDir.DotProduct(lDir), sin = Math.Sqrt(Math.Max(0, 1 - cos * cos));
             double hw = lower.BodyW / 2;
-            double r, side;            // footprint of the upper elbow over the riser / half width of its leg
+            double r, side;
             if (upper.Fam.IsRect)
             {
                 double hx = upper.H / 2, hy = upper.W / 2;
-                // the section rectangle of the upper elbow, measured along lDir
                 double cx = Math.Abs(lDir.DotProduct(uDir)), cy = Math.Abs(lDir.DotProduct(uDir.GetPerpendicularVector()));
                 r = Math.Min(cx < 1e-6 ? double.MaxValue : hx / cx, cy < 1e-6 ? double.MaxValue : hy / cy);
                 side = hy;
             }
             else { r = upper.BodyW / 2; side = r; }
-            if (cos > Math.Cos(25 * Deg)) return ce;                         // lower leg runs under the upper one
+            if (cos > Math.Cos(25 * Deg)) return ce;
             double t = r;
-            if (cos > 1e-6) t = Math.Max(r, (side + hw * cos) / Math.Max(sin, 1e-6));   // leaves the upper leg sideways
+            if (cos > 1e-6) t = Math.Max(r, (side + hw * cos) / Math.Max(sin, 1e-6));
             return Math.Min(t, ce);
         }
 
-        /// <summary>Tee whose branch turns up/down (run horizontal in plan). Run along X centred on origin.</summary>
         public static List<Entity> VertTee(Dims d, bool up)
         {
             var ents = new List<Entity>();
@@ -491,7 +638,6 @@ namespace OFluid
             return ents;
         }
 
-        /// <summary>Riser tee: the run is vertical (one leg up, one down), the horizontal pipe is the branch on -X.</summary>
         public static List<Entity> RiserTee(Dims d)
         {
             var ents = new List<Entity>();
@@ -505,7 +651,9 @@ namespace OFluid
             return ents;
         }
 
-        public static string ElbowKind(double defl) => (defl >= 0 ? "EL" : "ER") + F(Math.Round(Math.Abs(defl), 1));
-        public static string TeeKind(Dims br, double ang) => $"T{F(Math.Round(ang, 1))}_{br.Fam.Id}{br.Key}";
+        public static string ElbowKind(double defl, bool mitered = false) =>
+            (mitered ? (defl >= 0 ? "EML" : "EMR") : defl >= 0 ? "EL" : "ER") + F(Math.Round(Math.Abs(defl), 1));
+        public static string TeeKind(Dims br, double ang, bool flip = false) =>
+            $"T{F(Math.Round(ang, 1))}_{(flip ? "F_" : "")}{br.Fam.Id}{br.Key}";
     }
 }

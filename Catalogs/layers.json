@@ -1,0 +1,10 @@
+{
+  "_comment": "Configurable layer naming and optional RGB colour overrides for consultant CAD standards. Tokens in pattern: {DISC} (W/D/F/M) and {SYS} (system code). Edit freely, then run OFCATALOG.",
+  "pattern": "OF-{DISC}-{SYS}",
+  "centerSuffix": "-CL",
+  "tagSuffix": "-TAG",
+  "pathSuffix": "-PATH",
+  "insulationSuffix": "-INS",
+  "overrides": {
+  }
+}

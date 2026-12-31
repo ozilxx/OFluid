@@ -5,7 +5,6 @@ using System.IO;
 using System.Linq;
 using OFluid.Json;
 
-
 namespace OFluid
 {
     public class SizeRow
@@ -24,6 +23,78 @@ namespace OFluid
         [JsonPropertyName("joint")] public string Joint { get; set; }
         [JsonPropertyName("cplX")] public double CplX { get; set; }
         [JsonPropertyName("cplZ")] public double CplZ { get; set; }
+        [JsonPropertyName("wallMm")] public double WallMm { get; set; }
+    }
+
+    public class DuctGaugeRule
+    {
+        [JsonPropertyName("maxSideMm")] public double MaxSideMm { get; set; }
+        [JsonPropertyName("gauge")] public int Gauge { get; set; }
+        [JsonPropertyName("thicknessMm")] public double ThicknessMm { get; set; }
+    }
+
+    public class DuctGaugeSchedule
+    {
+        [JsonPropertyName("note")] public string Note { get; set; } = "Editable project duct gauge schedule (not an automated SMACNA compliance certification).";
+        [JsonPropertyName("material")] public string Material { get; set; } = "Galvanised steel";
+        [JsonPropertyName("densityKgM3")] public double DensityKgM3 { get; set; } = 7850;
+        [JsonPropertyName("wasteFactor")] public double WasteFactor { get; set; } = 1.0;
+        [JsonPropertyName("rect")] public List<DuctGaugeRule> Rect { get; set; } = new();
+        [JsonPropertyName("round")] public List<DuctGaugeRule> Round { get; set; } = new();
+
+        public static DuctGaugeSchedule CreateDefault() => new()
+        {
+            Rect = new List<DuctGaugeRule>
+            {
+                new() { MaxSideMm = 300, Gauge = 26, ThicknessMm = 0.55 },
+                new() { MaxSideMm = 750, Gauge = 24, ThicknessMm = 0.70 },
+                new() { MaxSideMm = 1350, Gauge = 22, ThicknessMm = 0.85 },
+                new() { MaxSideMm = 2100, Gauge = 20, ThicknessMm = 1.00 },
+                new() { MaxSideMm = 99999, Gauge = 18, ThicknessMm = 1.30 },
+            },
+            Round = new List<DuctGaugeRule>
+            {
+                new() { MaxSideMm = 350, Gauge = 26, ThicknessMm = 0.55 },
+                new() { MaxSideMm = 630, Gauge = 24, ThicknessMm = 0.70 },
+                new() { MaxSideMm = 900, Gauge = 22, ThicknessMm = 0.85 },
+                new() { MaxSideMm = 1250, Gauge = 20, ThicknessMm = 1.00 },
+                new() { MaxSideMm = 99999, Gauge = 18, ThicknessMm = 1.30 },
+            },
+        };
+    }
+
+    public static class DuctGaugeCatalog
+    {
+        public static DuctGaugeSchedule Current { get; private set; } = DuctGaugeSchedule.CreateDefault();
+
+        public static void Reset() => Current = DuctGaugeSchedule.CreateDefault();
+
+        public static void Load(string folder)
+        {
+            var path = Path.Combine(folder ?? ".", "duct_gauges.json");
+            if (!File.Exists(path)) return;
+            var loaded = JsonSerializer.Deserialize<DuctGaugeSchedule>(
+                File.ReadAllText(path),
+                new JsonSerializerOptions { ReadCommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+            if (loaded == null) throw new InvalidDataException("duct_gauges.json is empty or invalid.");
+            if (loaded.DensityKgM3 <= 0) loaded.DensityKgM3 = 7850;
+            if (loaded.WasteFactor <= 0) loaded.WasteFactor = 1.0;
+            if (loaded.Rect == null || loaded.Rect.Count == 0) loaded.Rect = DuctGaugeSchedule.CreateDefault().Rect;
+            if (loaded.Round == null || loaded.Round.Count == 0) loaded.Round = DuctGaugeSchedule.CreateDefault().Round;
+            Current = loaded;
+        }
+
+        public static (int gauge, double thicknessMm, double kgPerM2) Lookup(Dims d)
+        {
+            if (d == null || !d.Fam.IsDuct) return (0, 0, 0);
+            double maxSide = d.Fam.IsRect ? Math.Max(d.W, d.H) : d.W;
+            var table = d.Fam.IsRect ? Current.Rect : Current.Round;
+            var rule = table.OrderBy(r => r.MaxSideMm).FirstOrDefault(r => maxSide <= r.MaxSideMm)
+                       ?? table.OrderByDescending(r => r.MaxSideMm).FirstOrDefault()
+                       ?? new DuctGaugeRule { Gauge = 24, ThicknessMm = 0.70 };
+            double kgPerM2 = (rule.ThicknessMm / 1000.0) * Current.DensityKgM3;
+            return (rule.Gauge, rule.ThicknessMm, kgPerM2);
+        }
     }
 
     public class ReducerRow
@@ -44,21 +115,29 @@ namespace OFluid
         [JsonPropertyName("shape")] public string Shape { get; set; } = "pipe";
         [JsonPropertyName("tagPrefix")] public string TagPrefix { get; set; } = "";
         [JsonPropertyName("elbowRadiusFactor")] public double ElbowRadiusFactor { get; set; } = 1.0;
-        /// <summary>Rectangular duct radius elbow: inner (throat) radius, mm (Direction standard r = 120).</summary>
+        /// <summary>Rectangular duct radius elbow: minimum inner (throat) radius, mm.</summary>
         [JsonPropertyName("throatRadius")] public double ThroatRadius { get; set; } = 120;
         /// <summary>Straight collar of duct fittings before the flange, mm.</summary>
         [JsonPropertyName("collar")] public double Collar { get; set; } = 50;
         [JsonPropertyName("eccentricReducer")] public bool EccentricReducer { get; set; }
         /// <summary>Short name shown in the palette (no manufacturer).</summary>
         [JsonPropertyName("display")] public string Display { get; set; }
-        /// <summary>Drawing style: socket (PP-R fusion), steel (threaded / grooved), pvc (push-fit sockets), duct.</summary>
+        /// <summary>Drawing style: socket (PP-R/Copper fusion), steel (threaded / grooved), pvc (push-fit sockets), hdpe (electrofusion), duct.</summary>
         [JsonPropertyName("style")] public string Style { get; set; }
         [JsonPropertyName("sizes")] public List<SizeRow> Sizes { get; set; } = new();
         [JsonPropertyName("reducers")] public List<ReducerRow> Reducers { get; set; } = new();
 
         public bool IsDuct => Shape == "rect" || Shape == "round";
         public bool IsRect => Shape == "rect";
-        public string StyleOrDefault => Style ?? (IsDuct ? "duct" : Id switch { "PPR" => "socket", "PVCU" => "pvc", "STEEL" => "steel", _ => "socket" });
+        public string StyleOrDefault => Style ?? (IsDuct ? "duct" : Id switch
+        {
+            "PPR" => "socket",
+            "COPPER" => "socket",
+            "PVCU" => "pvc",
+            "HDPE" => "hdpe",
+            "STEEL" => "steel",
+            _ => "socket",
+        });
         public string ShortName => Display ?? (IsRect ? "Rectangular duct" : Shape == "round" ? "Round duct" : Material ?? Name);
 
         public override string ToString() => Name;
@@ -66,7 +145,7 @@ namespace OFluid
 
     /// <summary>
     /// Real dimensions of one size of one family, resolved from the catalogue
-    /// (pipes) or from SMACNA rules (ducts). All values in drawing units (mm).
+    /// (pipes) or from SMACNA rules (ducts). All values in millimetres (mm).
     /// </summary>
     public class Dims
     {
@@ -79,30 +158,34 @@ namespace OFluid
         public double E90, E45;     // centre-to-face of elbows
         public double TeeRun, TeeBranch, YRun, YBranch;
         public double Red;          // default reducer length when this is the big end
-        public string Joint = "";   // THR / GRV / ""
+        public string Joint = "";   // THR / GRV / BUTT / ""
         public double CplX, CplZ;   // grooved coupling housing OD / width
+        public double WallMm;       // optional pipe wall thickness (mm)
         public double R;            // ducts: centreline bend radius
 
         public bool Grooved => Joint == "GRV";
         public bool Threaded => Joint == "THR";
+        public bool Butt => Joint == "BUTT";
         public bool Custom;         // size typed by the user, scaled from the nearest catalogue size
 
         public string Style => Fam.StyleOrDefault;
         /// <summary>Plan width of fitting bodies (sockets / malleable bodies are wider than the pipe).</summary>
-        public double BodyW => Style == "socket" || (Style == "steel" && Threaded) ? FitW : W;
+        public double BodyW => Butt ? W : (Style == "socket" || (Style == "steel" && Threaded) ? FitW : W);
         /// <summary>Socket (hub) depth from the fitting face.</summary>
-        public double Socket => Style switch
+        public double Socket => Butt ? 0 : Style switch
         {
             "socket" => 0.33 * W + 8,
             "pvc" => 0.4 * W + 20,
+            "hdpe" => 0.25 * W + 18,
             _ => 0,
         };
 
         /// <summary>Straight length from the face before the bend of an elbow starts.</summary>
-        public double ElbowHub(double ce) => Style switch
+        public double ElbowHub(double ce) => Butt ? 0 : Style switch
         {
             "socket" => Math.Min(Socket, ce * 0.7),
             "pvc" => Math.Min(Socket, ce * 0.5),
+            "hdpe" => Math.Min(Socket, ce * 0.45),
             "steel" when Threaded => ce * 0.45,
             "duct" => Math.Min(Fam.Collar, ce * 0.5),
             _ => 0,
@@ -116,8 +199,7 @@ namespace OFluid
             if (Fam.IsDuct) return R * Math.Tan(a * Math.PI / 360.0) + Fam.Collar;
             if (Math.Abs(a - 90) <= 3) return E90;
             if (Math.Abs(a - 45) <= 3) return E45;
-            // any other angle: fabricated/segmented elbow with the 90 deg radius
-            double r = E90; // for a 90 deg elbow CE = R
+            double r = E90;
             double ce = r * Math.Tan(a * Math.PI / 360.0);
             return Math.Max(ce, FitW * 0.6);
         }
@@ -136,39 +218,72 @@ namespace OFluid
     {
         public static List<Family> Families { get; private set; } = new();
         public static string Folder { get; private set; }
+        public static string UserFolder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OFluid", "Catalogs");
         public static string LoadReport { get; private set; } = "";
 
-        public static void Load()
+        static bool IsReservedJson(string fileName) =>
+            string.Equals(fileName, "layers.json", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(fileName, "duct_gauges.json", StringComparison.OrdinalIgnoreCase);
+
+        static void LoadFamiliesFrom(string dir, List<Family> list, List<string> report, bool allowOverride)
+        {
+            foreach (var f in Directory.GetFiles(dir, "*.json").OrderBy(x => x))
+            {
+                if (IsReservedJson(Path.GetFileName(f))) continue;
+                try
+                {
+                    var fam = JsonSerializer.Deserialize<Family>(File.ReadAllText(f), new JsonSerializerOptions { ReadCommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+                    if (fam?.Id == null) { report.Add($"skipped {Path.GetFileName(f)} (missing id)"); continue; }
+                    int existing = list.FindIndex(x => string.Equals(x.Id, fam.Id, StringComparison.OrdinalIgnoreCase));
+                    if (existing >= 0 && !allowOverride) { report.Add($"skipped {Path.GetFileName(f)} (duplicate id)"); continue; }
+                    if (fam.Disciplines != null)
+                        fam.Disciplines = fam.Disciplines.Select(Systems.NormalizeDiscipline).Distinct().ToList();
+                    foreach (var s in fam.Sizes) if (string.IsNullOrEmpty(s.Label)) s.Label = s.Key;
+                    if (existing >= 0) { list[existing] = fam; report.Add($"user override {fam.Id}"); }
+                    else list.Add(fam);
+                }
+                catch (Exception ex) { report.Add($"error in {Path.GetFileName(f)}: {ex.Message}"); }
+            }
+        }
+
+        public static void Load(string customFolder = null)
         {
             var list = new List<Family>();
             var report = new List<string>();
-            string dir = Path.Combine(Path.GetDirectoryName(typeof(Catalog).Assembly.Location) ?? ".", "Catalogs");
+            string dir = customFolder ?? Path.Combine(Path.GetDirectoryName(typeof(Catalog).Assembly.Location) ?? ".", "Catalogs");
             Folder = dir;
             if (Directory.Exists(dir))
-            {
-                foreach (var f in Directory.GetFiles(dir, "*.json").OrderBy(x => x))
-                {
-                    try
-                    {
-                        var fam = JsonSerializer.Deserialize<Family>(File.ReadAllText(f), new JsonSerializerOptions { ReadCommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
-                        if (fam?.Id == null || list.Any(x => x.Id == fam.Id)) { report.Add($"skipped {Path.GetFileName(f)} (missing or duplicate id)"); continue; }
-                        foreach (var s in fam.Sizes) if (string.IsNullOrEmpty(s.Label)) s.Label = s.Key;
-                        list.Add(fam);
-                    }
-                    catch (Exception ex) { report.Add($"error in {Path.GetFileName(f)}: {ex.Message}"); }
-                }
-            }
-            else report.Add("Catalogs folder not found: " + dir);
-            Families = list;
-            try { ValveCatalog.Load(dir); report.Add($"{ValveCatalog.All.Count} valve types"); }
+                LoadFamiliesFrom(dir, list, report, allowOverride: false);
+            else
+                report.Add("Catalogs folder not found: " + dir);
+
+            try { LayerConfig.Reset(); LayerConfig.Load(dir); } catch (Exception ex) { report.Add("layers: " + ex.Message); }
+            try { DuctGaugeCatalog.Reset(); DuctGaugeCatalog.Load(dir); } catch (Exception ex) { report.Add("duct_gauges: " + ex.Message); }
+            try { ValveCatalog.Reset(); ValveCatalog.Load(dir); report.Add($"{ValveCatalog.All.Count} valve types"); }
             catch (Exception ex) { report.Add("valves: " + ex.Message); }
+
+            // Upgrade-safe user override folder (%APPDATA%\OFluid\Catalogs)
+            if (customFolder == null && Directory.Exists(UserFolder))
+            {
+                LoadFamiliesFrom(UserFolder, list, report, allowOverride: true);
+                if (File.Exists(Path.Combine(UserFolder, "layers.json")))
+                    try { LayerConfig.Load(UserFolder); } catch (Exception ex) { report.Add("user layers: " + ex.Message); }
+                if (File.Exists(Path.Combine(UserFolder, "duct_gauges.json")))
+                    try { DuctGaugeCatalog.Load(UserFolder); } catch (Exception ex) { report.Add("user duct_gauges: " + ex.Message); }
+                if (File.Exists(Path.Combine(UserFolder, "Valves", "valves.json")))
+                    try { ValveCatalog.MergeFrom(UserFolder); } catch (Exception ex) { report.Add("user valves: " + ex.Message); }
+            }
+            Families = list;
             LoadReport = string.Join("\n", report);
         }
 
-        public static Family Get(string id) => Families.FirstOrDefault(f => f.Id == id);
+        public static Family Get(string id) => Families.FirstOrDefault(f => string.Equals(f.Id, id, StringComparison.OrdinalIgnoreCase));
 
-        public static IEnumerable<Family> ForDiscipline(string disc) =>
-            Families.Where(f => f.Disciplines.Contains(disc, StringComparer.OrdinalIgnoreCase));
+        public static IEnumerable<Family> ForDiscipline(string disc)
+        {
+            var norm = Systems.NormalizeDiscipline(disc);
+            return Families.Where(f => f.Disciplines.Contains(norm, StringComparer.OrdinalIgnoreCase));
+        }
 
         static double P(string s) => double.Parse(s, CultureInfo.InvariantCulture);
 
@@ -186,12 +301,14 @@ namespace OFluid
                     return null;
                 d.Key = $"{w:0.#}x{h:0.#}"; d.Label = d.Key;
                 d.W = w; d.H = h; d.FitW = w;
-                double r = w / 2 + fam.ThroatRadius;           // radius elbow: throat r = 120, heel r = W + 120
+                double r = fam.ElbowRadiusFactor > 0
+                    ? Math.Max(w * fam.ElbowRadiusFactor, w / 2 + Math.Min(fam.ThroatRadius, 100))
+                    : w / 2 + fam.ThroatRadius;
                 d.R = r;
                 d.E90 = r + fam.Collar; d.E45 = r * Math.Tan(Math.PI / 8) + fam.Collar;
-                d.TeeRun = 0; d.TeeBranch = 100;                // resolved per branch in TeeDims
+                d.TeeRun = 0; d.TeeBranch = 100;
                 d.YRun = 0; d.YBranch = 150;
-                d.Red = 0;                                      // computed from both sizes
+                d.Red = 0;
                 return d;
             }
             if (fam.Shape == "round")
@@ -210,7 +327,6 @@ namespace OFluid
             double scale = 1;
             if (row == null)
             {
-                // custom size: scale every dimension from the nearest catalogue size
                 if (!double.TryParse(key.TrimStart('ø', 'Ø', 'd', 'D'), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) || v < 5 || v > 3000) return null;
                 var near = fam.Sizes.Where(z => double.TryParse(z.Key, NumberStyles.Float, CultureInfo.InvariantCulture, out _))
                                     .OrderBy(z => Math.Abs(P(z.Key) - v)).FirstOrDefault();
@@ -227,6 +343,7 @@ namespace OFluid
             d.YRun = row.YRun > 0 ? row.YRun : d.TeeRun; d.YBranch = row.YBranch > 0 ? row.YBranch : d.TeeBranch * 1.25;
             d.Red = row.Red > 0 ? row.Red : row.Od;
             d.Joint = row.Joint ?? ""; d.CplX = row.CplX; d.CplZ = row.CplZ;
+            d.WallMm = row.WallMm;
             return d;
         }
 
@@ -237,7 +354,7 @@ namespace OFluid
             {
                 Key = r.Key, Label = r.Label, Od = r.Od * k, FitOd = r.FitOd * k, E90 = r.E90 * k, E45 = r.E45 * k,
                 TeeRun = r.TeeRun * k, TeeBranch = r.TeeBranch * k, YRun = r.YRun * k, YBranch = r.YBranch * k,
-                Red = r.Red * k, Joint = r.Joint, CplX = r.CplX * k, CplZ = r.CplZ * k,
+                Red = r.Red * k, Joint = r.Joint, CplX = r.CplX * k, CplZ = r.CplZ * k, WallMm = r.WallMm * k,
             };
         }
 
@@ -264,7 +381,7 @@ namespace OFluid
             if (run.Fam.IsDuct)
             {
                 double collar = Shoe(br.W) + 100;
-                double r = br.W / 2 + (run.Fam.IsRect ? 50 : 50);
+                double r = br.W / 2 + 50;
                 if (y45) return (br.W / Math.Sin(Math.PI / 4) / 2 + 75, run.W / 2 + collar + 75);
                 return (r, run.W / 2 + collar);
             }

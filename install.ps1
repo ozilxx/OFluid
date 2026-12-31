@@ -48,6 +48,11 @@ try {
         if ($PSScriptRoot -like "$env:TEMP*") { Stop-WithError 'install.bat was run from inside the ZIP. Right-click the ZIP > Extract All, then run install.bat from the extracted folder.' }
         Stop-WithError "Bundle not found: $src"
     }
+    foreach ($relDll in @('Contents\net48\OFluid.dll', 'Contents\net8\OFluid.dll', 'Contents\net10\OFluid.dll')) {
+        if (-not (Test-Path (Join-Path $src $relDll))) {
+            Stop-WithError "Incomplete bundle: missing $relDll under $src"
+        }
+    }
     $src = (Get-Item $src).FullName
 
     # acad.exe keeps running for up to a minute after its window closes (saving profile, cloud sync).
