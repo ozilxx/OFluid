@@ -1188,7 +1188,7 @@ namespace OFluid
                     double[] widths = { 34, 18, 22, 58, 30, 16, 22 };
                     for (int c = 0; c < widths.Length; c++) tbl.Columns[c].Width = widths[c] * tblUnit;
                     tbl.MergeCells(CellRange.Create(tbl, 0, 0, 0, 6));
-                    tbl.Cells[0, 0].TextString = "OFluid Bill of Quantities (Ozil)";
+                    tbl.Cells[0, 0].TextString = "OFluid Bill of Quantities";
                     tbl.Cells[0, 0].TextHeight = txtH * 1.2;
                     tbl.Cells[0, 0].Alignment = CellAlignment.MiddleCenter;
                     string[] hdr = { "Discipline", "System", "Category", "Description", "Size", "Unit", "Qty" };

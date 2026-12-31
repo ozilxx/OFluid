@@ -1,4 +1,4 @@
-# OFluid 2.2 by Ozil
+# OFluid 2.2.1
 
 Built to be invisible.
 
@@ -9,7 +9,7 @@ OFluid is a 2D MEP add-in for AutoCAD covering **Water Supply**, **Drainage**, *
 - Tracks elevation (`BOD`/`COD`/`TOD` for ducts, `BOP`/`COP`/`TOP`/`IL` for pipes with real catalogue `wallMm`), slope (`%`), insulation envelope, vertical-envelope 2D crossing breaks (`HIDDEN`), mitered duct elbows with turning vanes, drainage 45° wye + elbow assemblies, 4-way pipe crosses, and end caps.
 - Includes connection-graph QA checking (`OFCHECK`), clean run joining (`OFJOIN`), and reversible grey architecture background prep (`OFGREY`).
 - Exports Bill of Quantities (`m`, `m²`, duct weight `kg` by gauge, true fitting sizes, valves) to a 6-sheet Excel workbook (`.xlsx`), AutoCAD Table, and UTF-8 CSV without silently overwriting existing files.
-- Docked Ozil palette (`#0A0A0A` ground, `#151515` controls with Cream rim, single `#801A22` primary action, official Horizon O mark) and **OFluid** ribbon tab.
+- Docked OFluid palette (`#0A0A0A` ground, `#151515` controls with Cream rim, single `#801A22` primary action, OFluid mark) and **OFluid** ribbon tab.
 
 ## Supported AutoCAD versions
 

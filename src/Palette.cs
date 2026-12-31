@@ -21,7 +21,7 @@ namespace OFluid
         {
             if (_ps == null)
             {
-                _ps = new PaletteSet("OFluid · Ozil", new Guid("6C3B0B52-6E57-4B0B-9C2B-3F0F0A9E5A12"))
+                _ps = new PaletteSet("OFluid", new Guid("6C3B0B52-6E57-4B0B-9C2B-3F0F0A9E5A12"))
                 {
                     Style = PaletteSetStyles.ShowCloseButton | PaletteSetStyles.ShowAutoHideButton | PaletteSetStyles.ShowPropertiesMenu,
                     MinimumSize = new System.Drawing.Size(296, 580),
@@ -53,7 +53,7 @@ namespace OFluid
     }
 
     /// <summary>
-    /// Ozil dark palette: true black ground (#0A0A0A), solid carbon controls (#151515) with thin
+    /// OFluid dark palette: true black ground (#0A0A0A), solid carbon controls (#151515) with thin
     /// Cream rim (35%), one Wine Red (#801A22) primary action, solid Cream selected chips.
     /// </summary>
     public class PaletteView : UserControl
@@ -79,14 +79,15 @@ namespace OFluid
             var root = new DockPanel();
             var header = new StackPanel { Background = OzilTheme.Bg };
 
-            // Brand header: official Ozil lockup + OFluid title + calm tagline
+            // Brand header: OFluid geometric mark + OFluid title + calm tagline
             var brand = new DockPanel { Margin = new Thickness(14, 14, 14, 0) };
-            var lockup = Icons.OzilLockup(15);
-            lockup.VerticalAlignment = VerticalAlignment.Center;
-            DockPanel.SetDock(lockup, Dock.Right);
-            brand.Children.Add(lockup);
+            var mark = Icons.OFluidMark(28);
+            mark.Margin = new Thickness(0, 0, 10, 0);
+            mark.VerticalAlignment = VerticalAlignment.Center;
+            DockPanel.SetDock(mark, Dock.Left);
+            brand.Children.Add(mark);
 
-            var titleStack = new StackPanel();
+            var titleStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             titleStack.Children.Add(new TextBlock
             {
                 Text = "OFluid",

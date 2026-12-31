@@ -5,7 +5,7 @@ using AcApp = Autodesk.AutoCAD.ApplicationServices.Core.Application;
 
 namespace OFluid
 {
-    /// <summary>"OFluid" AutoCAD ribbon tab styled with Ozil brand marks and colours.</summary>
+    /// <summary>"OFluid" AutoCAD ribbon tab styled with the OFluid mark and colour palette.</summary>
     public static class OfRibbon
     {
         const string TabId = "OFLUID_TAB";
@@ -41,8 +41,8 @@ namespace OFluid
         {
             Text = text, ShowText = true, ShowImage = true, CommandParameter = cmd, CommandHandler = new Cmd(),
             ToolTip = tip, Size = RibbonItemSize.Large, Orientation = System.Windows.Controls.Orientation.Vertical,
-            LargeImage = icon == "ozilMark" ? Icons.OzilMarkImage() : Icons.Image(icon, accent ? InkLightIcon : CreamIcon),
-            Image = icon == "ozilMark" ? Icons.OzilMarkImage() : Icons.Image(icon, accent ? InkLightIcon : CreamIcon),
+            LargeImage = icon == "ofluidMark" ? Icons.OFluidMarkImage() : Icons.Image(icon, accent ? InkLightIcon : CreamIcon),
+            Image = icon == "ofluidMark" ? Icons.OFluidMarkImage() : Icons.Image(icon, accent ? InkLightIcon : CreamIcon),
         };
 
         static RibbonPanel Panel(string title, params RibbonButton[] buttons)
@@ -58,8 +58,8 @@ namespace OFluid
             if (ribbon == null || ribbon.FindTab(TabId) != null) return;
             var tab = new RibbonTab { Title = "OFluid", Id = TabId };
 
-            tab.Panels.Add(Panel("Ozil",
-                Btn("Palette", "OFLUID", "Show the docked OFluid palette", "ozilMark"),
+            tab.Panels.Add(Panel("OFluid",
+                Btn("Palette", "OFLUID", "Show the docked OFluid palette", "ofluidMark"),
                 Btn("Settings", "OFSET", "Discipline, system, material, size", "settings"),
                 Btn("Units", "OFUNITS", "Drawing units and plot scale", "units")));
 

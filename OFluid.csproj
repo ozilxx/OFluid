@@ -15,7 +15,7 @@
     <LangVersion>latest</LangVersion>
     <AssemblyName>OFluid</AssemblyName>
     <RootNamespace>OFluid</RootNamespace>
-    <Version>2.2.0</Version>
+    <Version>2.2.1</Version>
     <PlatformTarget>x64</PlatformTarget>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <DebugType>none</DebugType>
